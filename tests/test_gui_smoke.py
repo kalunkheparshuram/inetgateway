@@ -280,18 +280,38 @@ class GuiSmoke(unittest.TestCase):
         self.assertEqual(len(self.app.intel_cache.entries), 0)
         self.assertEqual(v.kpi["total"].cget("text"), "0")
 
+    
     def test_card_shape_follows_the_widget_size_without_being_rebuilt(self):
         self.show()
         card = next(w for w in self.root._themed if isinstance(w, lg.Card))
+
         ids = list(card._ids)
+        initial_item_count = len(card._cv.find_all())
+
         for size in ("900x600+0+0", "1300x800+0+0", "1000x650+0+0"):
             self.root.geometry(size)
             self.pump(0.3)
+
             w, h, r = card._laid
-            self.assertEqual((w, h), (card._cv.winfo_width(), card._cv.winfo_height()))
-            self.assertEqual(card._cv.coords(card._ids[0]), [r, 0, w - r, h])
-            self.assertEqual(card._ids, ids)                  # same canvas items: moved, never re-created
-        self.assertEqual(len(card._cv.find_all()), 8)
+
+            self.assertEqual(
+                (w, h),
+                (card._cv.winfo_width(), card._cv.winfo_height())
+            )
+
+            self.assertEqual(
+                card._cv.coords(card._ids[0]),
+                [r, 0, w - r, h]
+            )
+
+            self.assertEqual(card._ids, ids)
+
+            # Resizing must not create or remove canvas objects.
+            self.assertEqual(
+                len(card._cv.find_all()),
+                initial_item_count
+            )
+
 
     def test_only_the_visible_tab_is_laid_out_and_charts_are_not_redrawn_while_hidden(self):
         self.show()
