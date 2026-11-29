@@ -102,13 +102,40 @@ jobs:
           ls -l
           sha256sum -- *.exe *.deb > SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - name: Create the GitHub release
+     
+      - name: Create or update the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 packaging/release_notes.py "$GITHUB_REF_NAME" > notes.md
-          PRE=""
-          case "$GITHUB_REF_NAME" in v0.*|*-*) PRE="--prerelease" ;; esac
-          gh release create "$GITHUB_REF_NAME" artifacts/* \
-            --title "InetGateway ${GITHUB_REF_NAME#v}" \
-            --notes-file notes.md --verify-tag $PRE
+          set -euo pipefail
+
+          TAG="$GITHUB_REF_NAME"
+
+          python3 packaging/release_notes.py "$TAG" > notes.md
+
+          PRE=()
+          case "$TAG" in
+            v0.*|*-*) PRE=(--prerelease) ;;
+          esac
+
+          TITLE="InetGateway ${TAG#v}"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists. Updating it."
+
+            gh release edit "$TAG" \
+              --title "$TITLE" \
+              --notes-file notes.md \
+              "${PRE[@]}"
+
+            gh release upload "$TAG" artifacts/* --clobber
+          else
+            echo "Creating new release $TAG."
+
+            gh release create "$TAG" artifacts/* \
+              --title "$TITLE" \
+              --notes-file notes.md \
+              --verify-tag \
+              "${PRE[@]}"
+          fi
+
