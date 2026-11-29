@@ -4,8 +4,8 @@
 """InetGateway - a small, offline, Wireshark-style packet viewer for Windows 10/11.
 
 Standard library only (Python 3.12+ with Tcl/Tk). Offline by default: no telemetry, no
-database. The only network activity it can start is the optional VirusTotal lookups the user
-enables in the Threat Intel tab. See README.md for what it can and cannot see.
+database. The only network activity it can start is the optional threat-intelligence lookups
+(to providers the user chooses) that the user enables in the Threat Intel tab. See README.md for what it can and cannot see.
 
 Capture backends:
   * Raw socket (SIO_RCVALL): no driver needed, needs Administrator, IPv4 only,
@@ -38,6 +38,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 try:
@@ -46,7 +47,7 @@ try:
 except ImportError:  # stripped Python: the core stays importable, the GUI does not start
     tk = None
 
-__version__ = "0.1.0"
+__version__ = "0.2.1"
 APP_NAME = "InetGateway"
 ICON_PNG_B64 = (
     "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAGmElEQVR42uXb+VtUZRQH8PN7m6JtTuXS4pK7uZZLrqll1vOkVoob"
@@ -94,15 +95,14 @@ DEFAULT_CONFIG = {
     "max_packets": 50000,
     "promiscuous": False,
     "interface": "",
-    "vt_enabled": False,   # VirusTotal lookups: OFF until the user turns them on
-    "vt_rpm": 4,
-    "vt_daily": 500,
-    "vt_auto_ip": False,
-    "vt_auto_domain": False,
-    "vt_auto_hash": False,
+    "ti_enabled": False,   # threat-intel lookups (master switch): OFF until the user turns them on
+    "ti_auto_ip": False,
+    "ti_auto_domain": False,
+    "ti_auto_hash": False,
+    "providers": {},       # per provider: {"enabled": bool, "rpm": int, "daily": int}
 }
-CONFIG_LIMITS = {"snaplen": (64, 65535), "max_packets": (1000, 500000), "vt_rpm": (1, 60), "vt_daily": (1, 100000)}
-CONFIG_BOOLS = ("promiscuous", "vt_enabled", "vt_auto_ip", "vt_auto_domain", "vt_auto_hash")
+CONFIG_LIMITS = {"snaplen": (64, 65535), "max_packets": (1000, 500000)}
+CONFIG_BOOLS = ("promiscuous", "ti_enabled", "ti_auto_ip", "ti_auto_domain", "ti_auto_hash")
 
 
 def config_dir() -> str:
@@ -114,6 +114,63 @@ def config_dir() -> str:
     else:
         base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
     return os.path.join(base, APP_NAME)
+
+
+JSON_ERRORS = (ValueError, RecursionError)  # RecursionError: absurdly nested JSON in a hostile file or answer
+
+
+def read_json_capped(path: str, limit: int = 1_000_000):
+    """Read a JSON file we wrote ourselves, refusing anything larger than `limit` bytes."""
+    with open(path, "rb") as f:
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("file is larger than %d bytes" % limit)
+    return json.loads(data.decode("utf-8"))
+
+
+def _ensure_private_dir(path: str):
+    existed = os.path.isdir(path)
+    os.makedirs(path, exist_ok=True)
+    if not existed and os.name != "nt":
+        try:
+            os.chmod(path, 0o700)  # settings, keys and cache are for this user only
+        except OSError:
+            pass
+
+
+def _write_atomic(path: str, binary: bool, fn):
+    """Write `path` through a randomly named temp file in the same folder (no predictable name to hijack)."""
+    d = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".inetgateway-", suffix=".tmp")
+    try:
+        kw = {} if binary else {"newline": "", "encoding": "utf-8-sig"}
+        with os.fdopen(fd, "wb" if binary else "w", **kw) as f:
+            fn(f)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _clean_provider_settings(raw) -> dict:
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    for pid, st in list(raw.items())[:50]:
+        if not (isinstance(pid, str) and re.match(r"^[a-z0-9][a-z0-9_-]{1,31}$", pid) and isinstance(st, dict)):
+            continue
+        clean = {}
+        if isinstance(st.get("enabled"), bool):
+            clean["enabled"] = st["enabled"]
+        for key, hi in (("rpm", 60), ("daily", 100000)):
+            v = st.get(key)
+            if isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= hi:
+                clean[key] = v
+        out[pid] = clean
+    return out
 
 
 def validate_config(raw) -> dict:
@@ -132,6 +189,14 @@ def validate_config(raw) -> dict:
     iface = raw.get("interface")
     if isinstance(iface, str) and len(iface) <= 256:
         cfg["interface"] = iface
+    cfg["providers"] = _clean_provider_settings(raw.get("providers"))
+    # settings written by version 0.1.x (VirusTotal only) are carried over
+    for old, new in (("vt_enabled", "ti_enabled"), ("vt_auto_ip", "ti_auto_ip"), ("vt_auto_domain", "ti_auto_domain"),
+                     ("vt_auto_hash", "ti_auto_hash")):
+        if new not in raw and isinstance(raw.get(old), bool):
+            cfg[new] = raw[old]
+    if raw.get("vt_enabled") is True and "virustotal" not in cfg["providers"] and "providers" not in raw:
+        cfg["providers"]["virustotal"] = {"enabled": True}
     return cfg
 
 
@@ -139,11 +204,10 @@ def load_config(path: str | None = None):
     """Return (config, warning_or_None). A corrupt file is set aside, never crashes."""
     path = path or os.path.join(config_dir(), "config.json")
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            raw = json.load(f)
+        raw = read_json_capped(path)
     except FileNotFoundError:
         return dict(DEFAULT_CONFIG), None
-    except (OSError, ValueError):
+    except (OSError,) + JSON_ERRORS:
         try:
             os.replace(path, path + ".bad")
         except OSError:
@@ -156,7 +220,7 @@ def save_config(cfg: dict, path: str | None = None) -> bool:
     path = path or os.path.join(config_dir(), "config.json")
     tmp = None
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        _ensure_private_dir(os.path.dirname(path))
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(validate_config(cfg), f, indent=2)
@@ -621,28 +685,26 @@ def csv_safe(value) -> str:
 
 
 def export_csv(path: str, packets, t0: float):
-    tmp = path + ".tmp"
-    with open(tmp, "w", newline="", encoding="utf-8-sig") as f:
+    def body(f):
         w = csv.writer(f)
         w.writerow(["No", "Time (s)", "Epoch", "Source", "Destination", "Protocol", "Length", "Process", "Info"])
         for p in packets:
             w.writerow([p.no, "%.6f" % (p.ts - t0), "%.6f" % p.ts, csv_safe(p.src), csv_safe(p.dst),
                         csv_safe(p.proto), p.wirelen, csv_safe(p.proc), csv_safe(p.info)])
-    os.replace(tmp, path)
+    _write_atomic(path, False, body)
 
 
 def write_pcap(path: str, packets, linktype: int, snaplen: int):
-    tmp = path + ".tmp"
-    with open(tmp, "wb") as f:
+    def body(f):
         f.write(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, snaplen, linktype))
         for p in packets:
             sec = int(p.ts)
             f.write(struct.pack("<IIII", sec, int((p.ts - sec) * 1e6), len(p.raw), p.wirelen))
             f.write(p.raw)
-    os.replace(tmp, path)
+    _write_atomic(path, True, body)
 
 
-def read_pcap(path: str, max_packets: int = 500000):
+def read_pcap(path: str, max_packets: int = 500000, max_bytes: int = 256 * 1024 * 1024):
     """Classic pcap only (not pcapng). Returns (linktype, snaplen, [(ts, bytes, wirelen)])."""
     with open(path, "rb") as f:
         gh = f.read(24)
@@ -654,7 +716,7 @@ def read_pcap(path: str, max_packets: int = 500000):
             raise ValueError("not a classic pcap file (pcapng is not supported)")
         e, div = magics[gh[:4]]
         _, _, _, _, snaplen, network = struct.unpack(e + "HHiIII", gh[4:24])
-        out = []
+        out, total = [], 0
         while len(out) < max_packets:
             h = f.read(16)
             if len(h) < 16:
@@ -662,6 +724,9 @@ def read_pcap(path: str, max_packets: int = 500000):
             sec, frac, caplen, wirelen = struct.unpack(e + "IIII", h)
             if caplen > 262144:
                 raise ValueError("corrupt record length")
+            total += caplen
+            if total > max_bytes:
+                raise ValueError("The file holds more than %d MB of packet data; open a smaller capture or split it first." % (max_bytes >> 20))
             data = f.read(caplen)
             if len(data) < caplen:
                 break
@@ -1595,7 +1660,7 @@ class Stats:
         return agg
 
 
-def draw_line_chart(cv, c, font, sent, recv, title):
+def draw_line_chart(cv, c, font, sent, recv, title, unit="rate", names=("Sent", "Received"), xleft=None):
     cv.delete("all")
     cv.configure(bg=c["panel"])
     w, h = max(cv.winfo_width(), 240), max(cv.winfo_height(), 140)
@@ -1607,7 +1672,8 @@ def draw_line_chart(cv, c, font, sent, recv, title):
     for i in range(5):
         y = top + ph * i / 4
         cv.create_line(left, y, w - right, y, fill=c["head"])
-        cv.create_text(left - 5, y, anchor="e", text=fmt_rate(ymax * (4 - i) / 4), fill=c["fg"], font=font)
+        val = ymax * (4 - i) / 4
+        cv.create_text(left - 5, y, anchor="e", text=fmt_rate(val) if unit == "rate" else "%g" % val, fill=c["fg"], font=font)
     n = len(sent)
 
     def pts(vals):
@@ -1618,18 +1684,19 @@ def draw_line_chart(cv, c, font, sent, recv, title):
     if n >= 2:
         cv.create_line(*pts(sent), fill=c["accent"], width=2)
         cv.create_line(*pts(recv), fill=c["series2"], width=2, dash=(5, 3))
-    cv.create_text(left, h - 4, anchor="sw", text="-%d s" % n, fill=c["fg"], font=font)
+    cv.create_text(left, h - 4, anchor="sw", text=xleft or "-%d s" % n, fill=c["fg"], font=font)
     cv.create_text(w - right, h - 4, anchor="se", text="now", fill=c["fg"], font=font)
     lx = w - right - 190
     cv.create_line(lx, 15, lx + 24, 15, fill=c["accent"], width=2)
-    cv.create_text(lx + 30, 15, anchor="w", text="Sent", fill=c["fg"], font=font)
+    cv.create_text(lx + 30, 15, anchor="w", text=names[0], fill=c["fg"], font=font)
     cv.create_line(lx + 80, 15, lx + 104, 15, fill=c["series2"], width=2, dash=(5, 3))
-    cv.create_text(lx + 110, 15, anchor="w", text="Received", fill=c["fg"], font=font)
+    cv.create_text(lx + 110, 15, anchor="w", text=names[1], fill=c["fg"], font=font)
     if peak == 0:
-        cv.create_text(left + pw / 2, top + ph / 2, text="No traffic captured yet", fill=c["fg"], font=font)
+        cv.create_text(left + pw / 2, top + ph / 2, text="No traffic captured yet" if unit == "rate" else "No data yet",
+                       fill=c["fg"], font=font)
 
 
-def draw_pie(cv, c, pal, font, slices, title):
+def draw_pie(cv, c, pal, font, slices, title, color_map=None):
     cv.delete("all")
     cv.configure(bg=c["panel"])
     w, h = max(cv.winfo_width(), 240), max(cv.winfo_height(), 140)
@@ -1643,7 +1710,7 @@ def draw_pie(cv, c, pal, font, slices, title):
     box = (x0, y0, x0 + d, y0 + d)
     cum = 0.0
     for i, (label, v) in enumerate(slices):
-        colour = pal[i % len(pal)]
+        colour = (color_map or {}).get(label) or pal[i % len(pal)]
         frac = v / total
         if frac >= 0.9999:
             cv.create_oval(*box, fill=colour, outline=c["panel"], width=2)
@@ -1658,6 +1725,7 @@ def draw_pie(cv, c, pal, font, slices, title):
 
 
 def draw_bar_chart(cv, c, pal, font, items, title):
+    """items: (label, value) or (label, value, text) or (label, value, text, colour)."""
     cv.delete("all")
     cv.configure(bg=c["panel"])
     w, h = max(cv.winfo_width(), 240), max(cv.winfo_height(), 140)
@@ -1666,20 +1734,23 @@ def draw_bar_chart(cv, c, pal, font, items, title):
         cv.create_text(w / 2, h / 2, text="No data yet", fill=c["fg"], font=font)
         return
     label_w, value_w = 150, 70
-    vmax = max(v for _, v in items) or 1
+    vmax = max(it[1] for it in items) or 1
     row_h = max(14, min(24, (h - 40) // len(items)))
-    for i, (label, v) in enumerate(items):
+    for i, it in enumerate(items):
+        label, v = it[0], it[1]
+        text = it[2] if len(it) > 2 else fmt_bytes(v)
+        colour = it[3] if len(it) > 3 else pal[0]
         y = 32 + i * row_h
         cv.create_text(8, y + row_h / 2 - 1, anchor="w", text=label if len(label) <= 24 else label[:23] + "...",
                        fill=c["fg"], font=font)
         bw = max(1, (w - label_w - value_w - 16) * v / vmax)
-        cv.create_rectangle(label_w, y + 2, label_w + bw, y + row_h - 3, fill=pal[0], outline="")
-        cv.create_text(label_w + bw + 5, y + row_h / 2 - 1, anchor="w", text=fmt_bytes(v), fill=c["fg"], font=font)
+        cv.create_rectangle(label_w, y + 2, label_w + bw, y + row_h - 3, fill=colour, outline="")
+        cv.create_text(label_w + bw + 5, y + row_h / 2 - 1, anchor="w", text=text, fill=c["fg"], font=font)
 
 
 PALETTES = {
-    "light": ["#1f77b4", "#e67e22", "#2ca02c", "#c0392b", "#8e44ad", "#7f5a45", "#008b9b", "#6b6b6b"],
-    "dark": ["#6cb2ff", "#ffb04d", "#6fd36f", "#ff7b7b", "#c3a4ee", "#d9a68e", "#5fe0ee", "#b0b0b0"],
+    "light": ["#0077b6", "#00a878", "#00b4d8", "#e8710a", "#7b5ea7", "#4c9f70", "#d1495b", "#6b8794"],
+    "dark": ["#39d9e8", "#72d572", "#4da3ff", "#ffb04d", "#c3a4ee", "#00c896", "#ff7b7b", "#8fb9c9"],
 }
 
 
@@ -1693,6 +1764,9 @@ class DashboardView:
                ("intel", "Threat intel", 100, "w"), ("proto", "Proto:Port", 80, "w"), ("fwd", "From > To", 110, "e"),
                ("rev", "To > From", 110, "e"), ("first", "First seen", 150, "w"), ("last", "Last seen", 150, "w"))
     METRICS = ("Software / service", "Protocol", "Remote endpoint", "Direction")
+    KPIS = (("pkts", "\u25c6", "Total packets"), ("in", "\u25c0", "Incoming traffic"), ("out", "\u25b6", "Outgoing traffic"),
+            ("up", "\u25b2", "Upload speed"), ("down", "\u25bc", "Download speed"), ("apps", "\u25cf", "Active applications"),
+            ("ips", "\u25ce", "Unique remote IPs"), ("ti", "\u26a0", "Threat intel alerts"))
 
     def __init__(self, parent, app):
         self.app, self.frame = app, parent
@@ -1703,10 +1777,26 @@ class DashboardView:
         self.font = tkfont.nametofont("TkDefaultFont").copy()
         self.font.configure(size=9)
 
-        top = Card(parent, pad=8)
-        top.pack(fill="x", pady=(0, 10))
-        self.summary = ttk.Label(top.body, text="", style="Card.TLabel")
-        self.summary.pack(side="left")
+        kp = ttk.Frame(parent)
+        kp.pack(fill="x", pady=(0, 6))
+        self.kpi = {}
+        for i, (key, icon, caption) in enumerate(self.KPIS):
+            kp.columnconfigure(i % 4, weight=1, uniform="dk")
+            c = Card(kp, pad=8)
+            c.grid(row=i // 4, column=i % 4, sticky="nsew", padx=(0 if i % 4 == 0 else 10, 0), pady=(0 if i < 4 else 8, 0))
+            head = ttk.Frame(c.body, style="Card.TFrame")
+            head.pack(fill="x")
+            ttk.Label(head, text=icon, style="Icon.TLabel").pack(side="left")
+            ttk.Label(head, text=caption, style="Muted.TLabel").pack(side="left", padx=(6, 0))
+            line = ttk.Frame(c.body, style="Card.TFrame")
+            line.pack(fill="x")
+            big = ttk.Label(line, text="0", style="Big.TLabel")
+            big.pack(side="left")
+            sub = ttk.Label(line, text="", style="Muted.TLabel")
+            sub.pack(side="right", anchor="s")
+            self.kpi[key] = (big, sub)
+        self.summary = ttk.Label(parent, text="", style="Note.TLabel")
+        self.summary.pack(fill="x", pady=(0, 6))
 
         charts = ttk.Frame(parent)
         charts.pack(fill="x", pady=(0, 10))
@@ -1731,8 +1821,9 @@ class DashboardView:
         c3.grid(row=0, column=2, sticky="nsew")
         self.cv_bar = tk.Canvas(c3.body, height=self.CHART_H, highlightthickness=0)
         self.cv_bar.pack(fill="both", expand=True)
+        self._job, self._stale = None, False
         for cv in (self.cv_line, self.cv_pie, self.cv_bar):
-            cv.bind("<Configure>", lambda e: self.redraw())
+            cv.bind("<Configure>", self._queue_redraw)
 
         panes = ttk.PanedWindow(parent, orient="horizontal")
         panes.pack(fill="both", expand=True)
@@ -1754,7 +1845,7 @@ class DashboardView:
             "Counts run from capture start (not limited by the packet buffer). Sent/Received = packets leaving/arriving at this PC. "
             "Encrypted traffic cannot be split into HTTP requests and responses. DNS names come only from DNS answers seen on "
             "this PC; no lookups are made. App DNS lookups often show under the DNS Client service, not the app that asked. "
-            "Threat intel column: VirusTotal engines flagging / total, only if you enabled lookups in the Threat Intel tab."))
+            "Threat intel column: worst severity among your enabled providers (sources flagging/answering), only if you enabled lookups in the Threat Intel tab."))
         self.note.pack(fill="x", pady=(8, 0))
         parent.bind("<Configure>", lambda e: self.note.configure(wraplength=max(300, e.width - 20)))
 
@@ -1777,6 +1868,23 @@ class DashboardView:
         self.colors, self.pal = dict(t), PALETTES[name]
         self.redraw()
 
+    def _queue_redraw(self, _e=None):
+        """Window resizing fires many Configure events: coalesce them into one redraw shortly after."""
+        if self._job is None:
+            self._job = self.frame.after(60, self._run_redraw)
+
+    def _run_redraw(self):
+        self._job = None
+        self.redraw()
+
+    def cancel_jobs(self):
+        if self._job is not None:
+            try:
+                self.frame.after_cancel(self._job)
+            except tk.TclError:
+                pass
+            self._job = None
+
     def reset(self):
         self.sel_app = None
         self.caption.configure(text="Activity: all software")
@@ -1785,7 +1893,10 @@ class DashboardView:
         self.tree_fl.delete(*self.tree_fl.get_children())
         self._line, self._pie, self._bar = ([], []), ([], ""), []
         self.summary.configure(text="")
-        self.redraw()
+        for big, sub in self.kpi.values():
+            big.configure(text="0")
+            sub.configure(text="")
+        self.redraw(force=True)
 
     def visible(self):
         try:
@@ -1849,6 +1960,7 @@ class DashboardView:
         self.summary.configure(text=text)
         end = time.time() if app.running else (st.last_ts or time.time())
         self._line = st.series_window(end, self.LINE_N)
+        self._refresh_kpis(end)
         m = self.metric.get()
         if m == "Software / service":
             items = [(a.name, a.total_bytes) for a in st.apps.values()]
@@ -1862,7 +1974,7 @@ class DashboardView:
         self._pie = (top_n_slices(items, 6), "Share of traffic by " + m.lower())
         rb = sorted(st.remote_bytes().items(), key=lambda kv: kv[1], reverse=True)[:8]
         self._bar = [((app.dns_map.get(ip) or ip), b) for ip, b in rb]
-        self.redraw()
+        self.redraw(force=True)
         rows = []
         self._app_by_iid = {}
         for a in st.apps_sorted()[:200]:
@@ -1873,7 +1985,42 @@ class DashboardView:
         self._sync(self.tree_sw, rows)
         self._fill_flows()
 
-    def redraw(self):
+    @staticmethod
+    def _trend(series):
+        """Last 10 s against the 10 s before it, from the real per-second counters; blank until there is history."""
+        if len(series) < 20:
+            return ""
+        a, b = sum(series[-10:]), sum(series[-20:-10])
+        if b <= 0:
+            return ""
+        pct = (a - b) * 100.0 / b
+        return "steady" if abs(pct) < 3 else ("\u25b2 %d%%" if pct > 0 else "\u25bc %d%%") % min(999, abs(round(pct)))
+
+    def _refresh_kpis(self, end):
+        app, st = self.app, self.app.stats
+        sent, recv = self._line
+        rate = lambda xs: sum(xs[-3:]) / max(1, len(xs[-3:]))
+        flows = list(st.flows.values())
+        ti = app.intel_view.flagged_count() if getattr(app, "intel_view", None) else 0
+        vals = {
+            "pkts": (str(st.sent_pkts + st.recv_pkts + st.other_pkts), "since start"),
+            "in": (fmt_bytes(st.recv_bytes), "%d pkts" % st.recv_pkts),
+            "out": (fmt_bytes(st.sent_bytes), "%d pkts" % st.sent_pkts),
+            "up": (fmt_rate(rate(sent)), self._trend(sent)),
+            "down": (fmt_rate(rate(recv)), self._trend(recv)),
+            "apps": (str(sum(1 for a in st.apps.values() if a.last >= end - 60)), "of %d seen" % len(st.apps)),
+            "ips": (str(len({f.remote for f in flows})), ""),
+            "ti": (str(ti), "" if app.ti_on() else "lookups off"),
+        }
+        for key, (big, sub) in self.kpi.items():
+            big.configure(text=vals[key][0])
+            sub.configure(text=vals[key][1])
+
+    def redraw(self, force=False):
+        if not force and not self.visible():
+            self._stale = True  # drawn when the tab is shown again
+            return
+        self._stale = False
         sent, recv = self._line
         draw_line_chart(self.cv_line, self.colors, self.font, sent, recv, "Throughput, last %d s" % self.LINE_N)
         draw_pie(self.cv_pie, self.colors, self.pal, self.font, self._pie[0], self._pie[1] or "Share of traffic")
@@ -1883,23 +2030,41 @@ class DashboardView:
 
 
 # --------------------------------------------------------------------------
-# Threat intelligence (optional, OFF by default): VirusTotal v3 lookups with the user's own API key
+# Threat intelligence (optional, OFF by default): pluggable providers
+#
+# A "provider" is a JSON definition: which hosts to ask, how to authenticate, which indicator types it
+# handles, and how to read its answer. VirusTotal, AbuseIPDB and GreyNoise are built-in definitions; users
+# can add their own (see docs/THREAT_INTEL_PROVIDERS.md). Nothing is sent until the user saves any needed
+# key, enables the provider and turns lookups on.
 # --------------------------------------------------------------------------
 
-VT_API = "https://www.virustotal.com/api/v3/"
-VT_GUI = "https://www.virustotal.com/gui/"
+SEVERITIES = ("High", "Low", "Review", "None", "Unknown")           # worst first
+SEV_RANK = {"High": 4, "Low": 3, "Review": 2, "None": 1, "Unknown": 0}
+FLAGGED = ("High", "Low", "Review")
+KINDS = ("ip", "domain", "file")
+PARSE_MODES = ("engine_counts", "score", "classification")
+PSEUDO_CTX = ("", "manual check", "DNS answer")
 _HASH_RE = re.compile(r"^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 _DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z][a-z0-9-]{1,62}$")
-_KEY_RE = re.compile(r"^[A-Za-z0-9]{32,128}$")
+_KEY_RE = re.compile(r"^[A-Za-z0-9._~+/=:-]{8,256}$")
+_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
+_HDR_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+_PATH_RE = re.compile(r"^[A-Za-z0-9_.\[\]-]{1,120}$")
+_PATH_TOKEN = re.compile(r"[^.\[\]]+|\[\d+\]")
+_TEMPLATE_TOKEN = re.compile(r"\$\{([A-Za-z0-9_.\[\]-]{1,120})\}")
+FORBIDDEN_HEADERS = ("host", "content-length", "transfer-encoding", "connection", "upgrade")
 NON_PUBLIC_SUFFIXES = (".local", ".lan", ".home", ".internal", ".localdomain", ".arpa", ".corp",
                        ".intranet", ".test", ".invalid", ".localhost", ".example", ".home.arpa")
-RESULT_FIELDS = ("kind", "q", "t", "status", "mal", "sus", "har", "und", "rep", "owner", "country", "note")
-CAUTION = ("Detections are evidence, not proof: security vendors disagree and false positives happen. "
+CAUTION = ("Detections are evidence, not proof: intelligence sources disagree and false positives happen. "
            "No detections does not mean safe, and an unknown file or address is not malicious by itself.")
 
 
+def worst_severity(sevs) -> str:
+    return max(sevs, key=lambda s: SEV_RANK.get(s, 0), default="Unknown")
+
+
 def _is_public(ip) -> bool:
-    # Python calls multicast "global"; it is not something VirusTotal (or anyone) has a reputation for.
+    # Python calls multicast "global"; it is not something an intelligence source has a reputation for.
     return bool(ip.is_global and not (ip.is_multicast or ip.is_reserved or ip.is_loopback
                                       or ip.is_link_local or ip.is_unspecified))
 
@@ -1926,98 +2091,530 @@ def classify_indicator(text: str, allow_private: bool = False):
         ip = None
     if ip is not None:
         if not _is_public(ip) and not allow_private:
-            raise ValueError("That is a private, local, multicast or reserved address. VirusTotal has no data about it.")
+            raise ValueError("That is a private, local, multicast or reserved address. Intelligence sources have no data about it.")
         return "ip", str(ip)
     if _HASH_RE.match(t):
         return "file", t.lower()
     d = t.lower().rstrip(".")
     if _DOMAIN_RE.match(d):
         if d.endswith(NON_PUBLIC_SUFFIXES) and not allow_private:
-            raise ValueError("That looks like a local-only name. VirusTotal has no data about it.")
+            raise ValueError("That looks like a local-only name. Intelligence sources have no data about it.")
         return "domain", d
     raise ValueError("Enter a public IP address, a domain name, or a file hash (MD5, SHA-1 or SHA-256).")
 
 
-def vt_url(kind: str, value: str) -> str:
-    from urllib.parse import quote
-    seg = {"ip": "ip_addresses/", "domain": "domains/", "file": "files/"}[kind]
-    return VT_API + seg + quote(value, safe="")
+# ---- provider definitions ----------------------------------------------------------------------------
+
+def _no_ctl(s) -> bool:
+    return isinstance(s, str) and not any(ord(c) < 32 or ord(c) == 127 for c in s)
 
 
-def gui_link(kind: str, value: str) -> str:
-    from urllib.parse import quote
-    seg = {"ip": "ip-address/", "domain": "domain/", "file": "file/"}[kind]
-    return VT_GUI + seg + quote(value, safe="")
+def _check_url(tpl, what, need_value=True, ref=False):
+    if not isinstance(tpl, str) or not tpl or len(tpl) > 500 or not _no_ctl(tpl) or " " in tpl:
+        raise ValueError("%s must be a URL without spaces." % what)
+    u = urllib.parse.urlsplit(tpl)
+    if u.scheme != "https":
+        raise ValueError("%s must start with https:// (plain http is not allowed)." % what)
+    if not u.netloc or "@" in u.netloc or "{" in u.netloc or "}" in u.netloc:
+        raise ValueError("%s: the host must be fixed (no user@, no placeholders)." % what)
+    try:
+        host = u.hostname
+        u.port  # raises ValueError when the port is not a number
+    except ValueError:
+        raise ValueError("%s has an invalid host or port." % what) from None
+    if not host:
+        raise ValueError("%s has no host." % what)
+    if need_value and "{value}" not in tpl:
+        raise ValueError("%s must contain {value}." % what)
+    if "{" in tpl.replace("{value}", "").replace("{key}", "") or "}" in tpl.replace("{value}", "").replace("{key}", ""):
+        raise ValueError("%s: only {value} and {key} placeholders are allowed." % what)
+    if "{key}" in tpl and (ref or "{key}" in u.path or "{key}" not in u.query):
+        raise ValueError("%s: {key} is only allowed in the query string of an API URL (or in a header)." % what)
+    return u
 
 
-def parse_vt_response(kind: str, value: str, status: int, body: bytes, now: float) -> dict:
-    res = {"kind": kind, "q": value, "t": now, "status": "error", "mal": 0, "sus": 0, "har": 0, "und": 0,
-           "rep": None, "owner": "", "country": "", "note": ""}
-    if status == 200:
+def _check_path(p, what):
+    if not isinstance(p, str) or not _PATH_RE.match(p):
+        raise ValueError("%s must be a JSON field path like data.score or items[0].name." % what)
+    return p
+
+
+def _int_in(v, lo, hi, what, default=None):
+    if v is None:
+        if default is None:
+            raise ValueError("%s is required." % what)
+        return default
+    if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
+        raise ValueError("%s must be a whole number from %d to %d." % (what, lo, hi))
+    return v
+
+
+def _num_in(v, what, required=False):
+    if v is None:
+        if required:
+            raise ValueError("%s is required." % what)
+        return None
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not -1e9 <= v <= 1e9:
+        raise ValueError("%s must be a number." % what)
+    return v
+
+
+def _validate_parse(cfg):
+    if not isinstance(cfg, dict):
+        raise ValueError('"parse" must be an object.')
+    mode = cfg.get("mode")
+    if mode not in PARSE_MODES:
+        raise ValueError('"parse.mode" must be one of: %s.' % ", ".join(PARSE_MODES))
+    out = {"mode": mode}
+    if mode == "engine_counts":
+        out["malicious"] = _check_path(cfg.get("malicious"), "parse.malicious")
+        for k in ("suspicious", "harmless", "undetected"):
+            if cfg.get(k) is not None:
+                out[k] = _check_path(cfg[k], "parse." + k)
+        out["high_min"] = _int_in(cfg.get("high_min"), 1, 100000, "parse.high_min", 3)
+        out["low_min"] = _int_in(cfg.get("low_min"), 1, 100000, "parse.low_min", 1)
+        if out["low_min"] > out["high_min"]:
+            raise ValueError("parse.low_min must not be larger than parse.high_min.")
+    elif mode == "score":
+        if (cfg.get("score") is None) == (cfg.get("count_of") is None):
+            raise ValueError('Give exactly one of "parse.score" (a number field) or "parse.count_of" (a list field to count).')
+        for k in ("score", "count_of"):
+            if cfg.get(k) is not None:
+                out[k] = _check_path(cfg[k], "parse." + k)
+        out["high_min"] = _num_in(cfg.get("high_min"), "parse.high_min", True)
+        out["low_min"] = _num_in(cfg.get("low_min"), "parse.low_min")
+        out["review_min"] = _num_in(cfg.get("review_min"), "parse.review_min")
+        chain = [v for v in (out["high_min"], out["low_min"], out["review_min"]) if v is not None]
+        if chain != sorted(chain, reverse=True):
+            raise ValueError("Thresholds must go high_min >= low_min >= review_min.")
+    else:
+        out["value"] = _check_path(cfg.get("value"), "parse.value")
+        mp = cfg.get("map")
+        if not isinstance(mp, dict) or not mp or len(mp) > 30:
+            raise ValueError('"parse.map" must map answer values to severities (1 to 30 entries).')
+        out["map"] = {}
+        for k, v in mp.items():
+            if not isinstance(k, str) or not _no_ctl(k) or len(k) > 60 or v not in SEVERITIES:
+                raise ValueError('"parse.map" values must be one of: %s.' % ", ".join(SEVERITIES))
+            out["map"][k.lower()] = v
+    owner = cfg.get("owner")
+    if owner is not None:
+        owner = [owner] if isinstance(owner, str) else owner
+        if not isinstance(owner, list) or len(owner) > 6:
+            raise ValueError('"parse.owner" must be a field path or a list of up to 6.')
+        out["owner"] = [_check_path(x, "parse.owner") for x in owner]
+    if cfg.get("country") is not None:
+        out["country"] = _check_path(cfg["country"], "parse.country")
+    if cfg.get("detail") is not None:
+        d = cfg["detail"]
+        if not isinstance(d, str) or len(d) > 200 or not _no_ctl(d):
+            raise ValueError('"parse.detail" must be a short text, optionally with ${field.path} tokens.')
+        if d.count("${") != len(_TEMPLATE_TOKEN.findall(d)):
+            raise ValueError('"parse.detail": every ${...} must hold a field path such as ${data.score} (no spaces or quotes).')
+        out["detail"] = d
+    ex = cfg.get("extras")
+    if ex is not None:
+        if not isinstance(ex, dict) or len(ex) > 5:
+            raise ValueError('"parse.extras" must map up to 5 labels to field paths.')
+        out["extras"] = {}
+        for k, v in ex.items():
+            if not isinstance(k, str) or not _no_ctl(k) or not 1 <= len(k) <= 30:
+                raise ValueError('"parse.extras" labels must be short text.')
+            out["extras"][k] = _check_path(v, "parse.extras")
+    return out
+
+
+class Provider:
+    __slots__ = ("id", "name", "description", "urls", "ref_urls", "method", "headers", "body", "key_required",
+                 "rpm", "daily", "ttl", "parse", "not_found", "ca_file", "builtin")
+
+    @property
+    def types(self):
+        return [k for k in KINDS if k in self.urls]
+
+    @property
+    def hosts(self):
+        return sorted({urllib.parse.urlsplit(u).netloc for u in self.urls.values()})
+
+    def prefix(self, kind) -> str:
+        u = urllib.parse.urlsplit(self.urls[kind])
+        return "%s://%s/" % (u.scheme, u.netloc)
+
+    def ttl_seconds(self, kind) -> int:
+        return self.ttl.get(kind, 86400)
+
+    def to_spec(self) -> dict:
+        """A normalised, re-loadable JSON-able definition (used by 'Copy definition')."""
+        spec = {"id": self.id, "name": self.name, "urls": dict(self.urls), "method": self.method,
+                "headers": dict(self.headers), "key_required": self.key_required,
+                "rate": {"rpm": self.rpm, "daily": self.daily}, "parse": json.loads(json.dumps(self.parse)),
+                "not_found": list(self.not_found)}
+        if self.description:
+            spec["description"] = self.description
+        if self.body:
+            spec["body"] = self.body
+        if self.ref_urls:
+            spec["ref_urls"] = dict(self.ref_urls)
+        if self.ca_file:
+            spec["ca_file"] = self.ca_file
+        spec["ttl_hours"] = {k: v // 3600 for k, v in self.ttl.items()}
+        return spec
+
+
+def validate_provider(spec, builtin=False) -> "Provider":
+    """Check a provider definition (dict from JSON). Raises ValueError with a message meant for the user."""
+    if not isinstance(spec, dict):
+        raise ValueError("A provider definition must be a JSON object.")
+    if len(json.dumps(spec)) > 20000:
+        raise ValueError("The definition is too large.")
+    p = Provider()
+    p.builtin = builtin
+    p.id = spec.get("id")
+    if not isinstance(p.id, str) or not _ID_RE.match(p.id):
+        raise ValueError('"id" must be 2-32 characters: lowercase letters, digits, - and _ (for example "my-tip").')
+    if not builtin and p.id in BUILTIN_IDS:
+        raise ValueError('The id "%s" belongs to a built-in provider; choose another id.' % p.id)
+    p.name = spec.get("name")
+    if not isinstance(p.name, str) or not 1 <= len(p.name) <= 40 or not _no_ctl(p.name):
+        raise ValueError('"name" must be 1-40 characters of plain text.')
+    desc = spec.get("description", "")
+    if not isinstance(desc, str) or len(desc) > 200 or not _no_ctl(desc):
+        raise ValueError('"description" must be plain text up to 200 characters.')
+    p.description = desc
+    p.method = spec.get("method", "GET")
+    if p.method not in ("GET", "POST"):
+        raise ValueError('"method" must be GET or POST.')
+    # URLs: either "urls": {kind: template} or "url" + "types"
+    urls = {}
+    if isinstance(spec.get("urls"), dict):
+        urls = dict(spec["urls"])
+    elif "url" in spec:
+        types = spec.get("types")
+        if not isinstance(types, list) or not types or any(t not in KINDS for t in types):
+            raise ValueError('"types" must list the indicator types this provider handles: %s.' % ", ".join(KINDS))
+        urls = {t: spec["url"] for t in types}
+    if not urls or any(k not in KINDS for k in urls):
+        raise ValueError('Give "urls" like {"ip": "https://.../{value}"} (types: %s), or "url" together with "types".' % ", ".join(KINDS))
+    for k, tpl in urls.items():
+        _check_url(tpl, 'URL for "%s"' % k, need_value=(p.method != "POST"))   # a POST puts the value in the body
+    p.urls = urls
+    ref = {}
+    if isinstance(spec.get("ref_urls"), dict):
+        ref = dict(spec["ref_urls"])
+    elif spec.get("ref_url") is not None:
+        ref = {k: spec["ref_url"] for k in urls}
+    for k, tpl in ref.items():
+        if k not in KINDS:
+            raise ValueError('"ref_urls" keys must be among: %s.' % ", ".join(KINDS))
+        _check_url(tpl, 'Reference URL for "%s"' % k, ref=True)
+    p.ref_urls = ref
+    p.body = spec.get("body")
+    if p.method == "POST":
+        if not isinstance(p.body, str) or "{value}" not in p.body or len(p.body) > 2000 or not _no_ctl(p.body.replace("\n", " ")):
+            raise ValueError('A POST provider needs a JSON "body" text containing {value}.')
         try:
-            attrs = json.loads(body.decode("utf-8", "replace"))["data"]["attributes"]
-            stats = attrs.get("last_analysis_stats") or {}
-            if not isinstance(attrs, dict) or not isinstance(stats, dict):
-                raise TypeError
-        except (ValueError, KeyError, TypeError, AttributeError):
-            res["note"] = "Unexpected response format"
-            return res
+            json.loads(p.body.replace("{value}", "x"))
+        except ValueError:
+            raise ValueError('"body" must be valid JSON once {value} is replaced.') from None
+        if "{key}" in p.body:
+            raise ValueError('{key} may only be used in the URL query or in headers, not in the body.')
+    elif p.body is not None:
+        raise ValueError('"body" is only for POST providers.')
+    hdrs = spec.get("headers", {})
+    if not isinstance(hdrs, dict) or len(hdrs) > 10:
+        raise ValueError('"headers" must be an object with at most 10 entries.')
+    p.headers = {}
+    for k, v in hdrs.items():
+        if not isinstance(k, str) or not _HDR_RE.match(k) or k.lower() in FORBIDDEN_HEADERS:
+            raise ValueError("Header name %r is not allowed." % (k,))
+        if not isinstance(v, str) or len(v) > 300 or not _no_ctl(v) or "{" in v.replace("{key}", "") or "}" in v.replace("{key}", ""):
+            raise ValueError('Header "%s": only plain text and the {key} placeholder are allowed.' % k)
+        p.headers[k] = v
+    p.key_required = spec.get("key_required", True)
+    if not isinstance(p.key_required, bool):
+        raise ValueError('"key_required" must be true or false.')
+    uses_key = any("{key}" in v for v in p.headers.values()) or any("{key}" in t for t in urls.values())
+    if uses_key is False and p.key_required:
+        raise ValueError('"key_required" is true but no header or URL uses {key}. Add the key to a header (for example "Authorization": "Bearer {key}") or set key_required to false.')
+    rate = spec.get("rate", {})
+    if not isinstance(rate, dict):
+        raise ValueError('"rate" must be an object like {"rpm": 4, "daily": 500}.')
+    p.rpm = _int_in(rate.get("rpm"), 1, 60, "rate.rpm", 4)
+    p.daily = _int_in(rate.get("daily"), 1, 100000, "rate.daily", 500)
+    ttl = spec.get("ttl_hours")
+    if ttl is None:
+        ttl = {}
+    if isinstance(ttl, int) and not isinstance(ttl, bool):
+        ttl = {k: ttl for k in KINDS}
+    if not isinstance(ttl, dict):
+        raise ValueError('"ttl_hours" must be a number or an object per type.')
+    p.ttl = {k: _int_in(ttl.get(k), 1, 720, "ttl_hours." + k, 168 if k == "file" else 24) * 3600 for k in KINDS}
+    nf = spec.get("not_found", [404])
+    if not isinstance(nf, list) or any(isinstance(x, bool) or not isinstance(x, int) or not 400 <= x <= 499 for x in nf):
+        raise ValueError('"not_found" must be a list of HTTP status codes (400-499) that mean "no data".')
+    p.not_found = nf
+    p.ca_file = spec.get("ca_file")
+    if p.ca_file is not None and (not isinstance(p.ca_file, str) or len(p.ca_file) > 300 or not _no_ctl(p.ca_file)):
+        raise ValueError('"ca_file" must be a file path to a CA bundle (for a server with a private certificate authority).')
+    p.parse = _validate_parse(spec.get("parse"))
+    return p
 
-        def num(k):
-            v = stats.get(k, 0)
-            return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 10000 else 0
-        res.update(status="ok", mal=num("malicious"), sus=num("suspicious"), har=num("harmless"), und=num("undetected"))
-        rep = attrs.get("reputation")
-        if isinstance(rep, int) and not isinstance(rep, bool) and -100000 <= rep <= 100000:
-            res["rep"] = rep
-        if kind == "ip":
-            owner = attrs.get("as_owner")
-        elif kind == "file":
-            owner = attrs.get("meaningful_name") or attrs.get("type_description")
+
+BUILTIN_SPECS = [
+    {"id": "virustotal", "name": "VirusTotal", "description": "Multi-engine reputation for IPs, domains and file hashes.",
+     "urls": {"ip": "https://www.virustotal.com/api/v3/ip_addresses/{value}",
+              "domain": "https://www.virustotal.com/api/v3/domains/{value}",
+              "file": "https://www.virustotal.com/api/v3/files/{value}"},
+     "ref_urls": {"ip": "https://www.virustotal.com/gui/ip-address/{value}",
+                  "domain": "https://www.virustotal.com/gui/domain/{value}",
+                  "file": "https://www.virustotal.com/gui/file/{value}"},
+     "headers": {"x-apikey": "{key}", "accept": "application/json"}, "key_required": True,
+     "rate": {"rpm": 4, "daily": 500},
+     "parse": {"mode": "engine_counts",
+               "malicious": "data.attributes.last_analysis_stats.malicious",
+               "suspicious": "data.attributes.last_analysis_stats.suspicious",
+               "harmless": "data.attributes.last_analysis_stats.harmless",
+               "undetected": "data.attributes.last_analysis_stats.undetected", "high_min": 3, "low_min": 1,
+               "owner": ["data.attributes.as_owner", "data.attributes.meaningful_name", "data.attributes.registrar",
+                         "data.attributes.type_description"],
+               "country": "data.attributes.country", "extras": {"reputation": "data.attributes.reputation"}}},
+    {"id": "abuseipdb", "name": "AbuseIPDB", "description": "Community abuse reports and a confidence score for IP addresses.",
+     "types": ["ip"], "url": "https://api.abuseipdb.com/api/v2/check?ipAddress={value}&maxAgeInDays=90",
+     "ref_url": "https://www.abuseipdb.com/check/{value}",
+     "headers": {"Key": "{key}", "Accept": "application/json"}, "key_required": True, "rate": {"rpm": 10, "daily": 500},
+     "parse": {"mode": "score", "score": "data.abuseConfidenceScore", "high_min": 75, "low_min": 25, "review_min": 1,
+               "owner": ["data.isp", "data.domain"], "country": "data.countryCode",
+               "detail": "abuse confidence ${data.abuseConfidenceScore}%, ${data.totalReports} reports in 90 days",
+               "extras": {"usage type": "data.usageType"}}},
+    {"id": "greynoise", "name": "GreyNoise Community",
+     "description": "Is this IP a known internet scanner (noise) or a known benign service (RIOT)? The key is optional (higher limits with one).",
+     "types": ["ip"], "url": "https://api.greynoise.io/v3/community/{value}",
+     "ref_url": "https://viz.greynoise.io/ip/{value}",
+     "headers": {"key": "{key}", "accept": "application/json"}, "key_required": False, "rate": {"rpm": 4, "daily": 10},
+     "parse": {"mode": "classification", "value": "classification",
+               "map": {"malicious": "High", "suspicious": "Review", "unknown": "Review", "benign": "None"},
+               "owner": ["name"], "detail": "${classification}; noise ${noise}; RIOT ${riot}"}},
+]
+BUILTIN_IDS = tuple(s["id"] for s in BUILTIN_SPECS)
+
+
+def builtin_providers() -> dict:
+    return {s["id"]: validate_provider(s, builtin=True) for s in BUILTIN_SPECS}
+
+
+PROVIDER_TEMPLATE = json.dumps({
+    "id": "my-tip",
+    "name": "My threat intel source",
+    "description": "Replace the host and the field paths with those from your tool's API documentation.",
+    "types": ["ip", "domain"],
+    "url": "https://ti.example.org/api/v1/lookup?indicator={value}",
+    "headers": {"Authorization": "Bearer {key}", "Accept": "application/json"},
+    "key_required": True,
+    "rate": {"rpm": 4, "daily": 500},
+    "parse": {"mode": "score", "score": "risk.score", "high_min": 80, "low_min": 40, "review_min": 1,
+              "detail": "risk ${risk.score}, ${risk.reports} reports", "owner": ["asn.name"], "country": "geo.country"},
+}, indent=2)
+
+
+def load_custom_providers(directory=None):
+    """Read providers/*.json from the settings folder. Returns (providers dict, list of problems). Never raises."""
+    directory = directory or os.path.join(config_dir(), "providers")
+    found, problems = {}, []
+    try:
+        names = sorted(n for n in os.listdir(directory) if n.endswith(".json"))[:50]
+    except OSError:
+        return found, problems
+    for n in names:
+        try:
+            with open(os.path.join(directory, n), "r", encoding="utf-8") as f:
+                spec = json.loads(f.read(30000))
+            p = validate_provider(spec)
+            if p.id in found:
+                raise ValueError("duplicate id")
+            found[p.id] = p
+        except (OSError, RecursionError, ValueError) as e:
+            problems.append("%s: %s" % (n, e))
+    return found, problems
+
+
+def save_custom_provider(spec, directory=None) -> "Provider":
+    p = validate_provider(spec)
+    directory = directory or os.path.join(config_dir(), "providers")
+    _ensure_private_dir(directory)
+    path = os.path.join(directory, p.id + ".json")
+    fd, tmp = tempfile.mkstemp(dir=directory, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(spec, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    return p
+
+
+def delete_custom_provider(pid, directory=None):
+    directory = directory or os.path.join(config_dir(), "providers")
+    if _ID_RE.match(pid or ""):
+        try:
+            os.remove(os.path.join(directory, pid + ".json"))
+        except FileNotFoundError:
+            pass
+
+
+# ---- requests and answers --------------------------------------------------------------------------
+
+def json_get(obj, path):
+    cur = obj
+    for tok in _PATH_TOKEN.findall(path):
+        if tok.startswith("["):
+            i = int(tok[1:-1])
+            if isinstance(cur, list) and 0 <= i < len(cur):
+                cur = cur[i]
+            else:
+                return None
+        elif isinstance(cur, dict) and tok in cur:
+            cur = cur[tok]
         else:
-            owner = attrs.get("registrar")
-        res["owner"] = safe_text(owner or "", 60) if isinstance(owner, str) or owner is None else ""
-        country = attrs.get("country")
-        res["country"] = safe_text(country, 8) if isinstance(country, str) else ""
-        if res["mal"] + res["sus"] + res["har"] + res["und"] == 0:
-            res["note"] = "VirusTotal has no analysis results for this yet"
-    elif status == 404:
+            return None
+    return cur
+
+
+def _scalar_text(v) -> str:
+    if isinstance(v, bool):
+        return "yes" if v else "no"
+    if isinstance(v, (int, float)):
+        return str(v)
+    if isinstance(v, str):
+        return safe_text(v, 80)
+    return ""
+
+
+def render_template(tpl: str, doc) -> str:
+    return _TEMPLATE_TOKEN.sub(lambda m: _scalar_text(json_get(doc, m.group(1))), tpl)[:200]
+
+
+def build_request(p: "Provider", kind: str, value: str, key):
+    from urllib.parse import quote
+    url = p.urls[kind].replace("{value}", quote(value, safe=""))
+    if "{key}" in url:
+        url = url.replace("{key}", quote(key or "", safe=""))
+    headers = {}
+    for k, v in p.headers.items():
+        if "{key}" in v:
+            if not key:
+                continue  # optional key not saved: leave the header out
+            v = v.replace("{key}", key)
+        headers[k] = v
+    body = None
+    if p.method == "POST":
+        body = p.body.replace("{value}", json.dumps(value)[1:-1]).encode("utf-8")
+    return {"provider": p.id, "url": url, "method": p.method, "headers": headers, "body": body,
+            "ca_file": p.ca_file, "prefix": p.prefix(kind),
+            "redact": [key] if key else []}
+
+
+def provider_ref(p: "Provider", kind: str, value: str) -> str:
+    from urllib.parse import quote
+    tpl = p.ref_urls.get(kind)
+    return tpl.replace("{value}", quote(value, safe="")) if tpl else ""
+
+
+def parse_provider_response(p: "Provider", kind: str, value: str, status: int, body: bytes, now: float) -> dict:
+    res = {"provider": p.id, "kind": kind, "q": value, "t": now, "status": "error", "sev": "Unknown", "score": None,
+           "detail": "", "mal": 0, "sus": 0, "har": 0, "und": 0, "owner": "", "country": "", "ref": "", "note": "",
+           "extras": {}, "ctx": ""}
+    if 200 <= status < 300:
+        try:
+            doc = json.loads(body.decode("utf-8", "replace"))
+            if not isinstance(doc, (dict, list)):
+                raise ValueError
+        except JSON_ERRORS:
+            res["note"] = "The answer was not valid JSON"
+            return res
+        try:
+            _apply_parse(p, doc, res)
+        except (KeyError, TypeError, ValueError) as e:
+            res.update(status="error", sev="Unknown", note=safe_text(str(e) or "Unexpected answer format", 120))
+    elif status in p.not_found:
         res["status"] = "notfound"
     elif status in (401, 403):
-        res["status"] = "badkey"
-        res["note"] = "VirusTotal rejected the API key"
+        res.update(status="badkey", note="The provider rejected the API key")
     elif status == 429:
-        res["status"] = "ratelimited"
-        res["note"] = "VirusTotal rate limit hit"
+        res.update(status="ratelimited", note="The provider's rate limit was hit")
     elif status == 0:
         res["note"] = safe_text(body or b"network error", 120)
     else:
         res["note"] = "HTTP %d" % status
+    res["ref"] = provider_ref(p, kind, value)
     return res
 
 
-def engines(res: dict) -> int:
-    return res["mal"] + res["sus"] + res["har"] + res["und"]
+def _apply_parse(p, doc, res):
+    cfg = p.parse
+    mode = cfg["mode"]
 
-
-def severity(res: dict) -> str:
-    """High: 3+ engines say malicious. Low: 1-2 (could be false positives). Review: only 'suspicious'. None: no detections."""
-    if res.get("status") != "ok":
-        return "Unknown"
-    if res["mal"] >= 3:
-        return "High"
-    if res["mal"] >= 1:
-        return "Low"
-    if res["sus"] >= 1:
-        return "Review"
-    return "None"
+    def count(path):
+        v = json_get(doc, path) if path else None
+        return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 100000 else 0
+    if mode == "engine_counts":
+        if json_get(doc, cfg["malicious"]) is None:
+            raise ValueError("Expected fields are missing in the answer")
+        mal, sus, har, und = count(cfg["malicious"]), count(cfg.get("suspicious")), count(cfg.get("harmless")), count(cfg.get("undetected"))
+        res.update(mal=mal, sus=sus, har=har, und=und, status="ok",
+                   detail="%d malicious, %d suspicious of %d engines" % (mal, sus, mal + sus + har + und))
+        res["sev"] = "High" if mal >= cfg["high_min"] else "Low" if mal >= cfg["low_min"] else "Review" if sus >= 1 else "None"
+        if mal + sus + har + und == 0:
+            res["note"] = "The source has no analysis results for this yet"
+    elif mode == "score":
+        if "score" in cfg:
+            v = json_get(doc, cfg["score"])
+        else:
+            lst = json_get(doc, cfg["count_of"])
+            v = len(lst) if isinstance(lst, list) else None
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError("The score field is missing in the answer")
+        res["score"], res["status"] = float(v), "ok"
+        if v >= cfg["high_min"]:
+            res["sev"] = "High"
+        elif cfg.get("low_min") is not None and v >= cfg["low_min"]:
+            res["sev"] = "Low"
+        elif cfg.get("review_min") is not None and v >= cfg["review_min"]:
+            res["sev"] = "Review"
+        else:
+            res["sev"] = "None"
+        res["detail"] = "score %s" % (int(v) if float(v).is_integer() else round(v, 2))
+    else:
+        v = json_get(doc, cfg["value"])
+        if not isinstance(v, str):
+            raise ValueError("The classification field is missing in the answer")
+        res.update(status="ok", sev=cfg["map"].get(v.lower(), "Unknown"), detail="classification: " + safe_text(v, 40))
+    if cfg.get("detail"):
+        res["detail"] = render_template(cfg["detail"], doc)
+    for path in cfg.get("owner", []):
+        v = json_get(doc, path)
+        if isinstance(v, str) and v.strip():
+            res["owner"] = safe_text(v, 60)
+            break
+    if cfg.get("country"):
+        v = json_get(doc, cfg["country"])
+        res["country"] = safe_text(v, 8) if isinstance(v, str) else ""
+    for label, path in cfg.get("extras", {}).items():
+        t = _scalar_text(json_get(doc, path))
+        if t:
+            res["extras"][safe_text(label, 30)] = t
 
 
 def verdict_text(res: dict) -> str:
     st = res.get("status")
     if st == "ok":
-        return "%d malicious, %d suspicious of %d engines" % (res["mal"], res["sus"], engines(res))
-    return {"notfound": "Not in VirusTotal (no verdict)", "badkey": "API key rejected",
+        return res.get("detail") or res.get("sev", "")
+    return {"notfound": "No data (the source has never seen it)", "badkey": "API key rejected",
             "ratelimited": "Rate limited", "dailylimit": "Daily limit reached"}.get(st, "Lookup failed")
 
 
@@ -2036,109 +2633,165 @@ def sha256_file(path: str, limit: int = 512 * 1024 * 1024):
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **k):
-        return None  # never follow redirects: the API key must only ever go to the API host
+        return None  # never follow redirects: an API key must only ever go to the host the provider names
 
 
-def default_fetch(url: str, key: str):
-    """HTTPS GET to the VirusTotal API only. Returns (status, body); status 0 means a network error."""
-    if not url.startswith(VT_API):
-        return 0, b"refused: not a VirusTotal API URL"
-    req = urllib.request.Request(url, headers={"x-apikey": key, "accept": "application/json",
-                                               "User-Agent": "%s/%s" % (APP_NAME, __version__)})
-    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl.create_default_context()), _NoRedirect())
+def secret_pattern(secret: str):
+    """Regex matching `secret` however a URL library echoes it: each character raw or %XX-encoded (and + for space)."""
+    parts = []
+    for ch in secret:
+        opts = {re.escape(ch), "%%%02X" % ord(ch), "%%%02x" % ord(ch)}
+        if ch == " ":
+            opts.add(re.escape("+"))
+        parts.append("(?:%s)" % "|".join(sorted(opts, key=len, reverse=True)))
+    return re.compile("".join(parts))
+
+
+def default_fetch(req: dict):
+    """HTTPS request to the provider's own host only. Returns (status, body); status 0 means a network error."""
+    url = req.get("url", "")
+    if not url.startswith("https://") or not url.startswith(req.get("prefix") or "\0"):
+        return 0, b"refused: the address is not on the provider's host"
+    hdrs = {"accept": "application/json", "User-Agent": "%s/%s" % (APP_NAME, __version__)}
+    hdrs.update(req.get("headers") or {})
+    data = req.get("body")
+    if data is not None and not any(k.lower() == "content-type" for k in hdrs):
+        hdrs["Content-Type"] = "application/json"
+    patterns = [secret_pattern(x) for x in (req.get("redact") or ()) if x]
+
+    def scrub(text):
+        for pat in patterns:
+            text = pat.sub("***", text)
+        return text
     try:
-        with opener.open(req, timeout=15) as r:
-            return r.status, r.read(1_000_001)[:1_000_000]
+        ctx = ssl.create_default_context(cafile=req["ca_file"]) if req.get("ca_file") else ssl.create_default_context()
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2  # never fall back to old TLS, whatever the Python version
+        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), _NoRedirect())
+        r = urllib.request.Request(url, data=data, headers=hdrs, method=req.get("method", "GET"))
+        with opener.open(r, timeout=15) as resp:
+            return resp.status, resp.read(1_000_001)[:1_000_000]
     except urllib.error.HTTPError as e:
         return e.code, b""
     except (urllib.error.URLError, OSError, ssl.SSLError, ValueError) as e:
-        return 0, ("Network error: %s" % getattr(e, "reason", e)).encode("utf-8", "replace")
+        return 0, scrub("Network error: %s" % getattr(e, "reason", e)).encode("utf-8", "replace")
 
 
 def demo_hash(path: str) -> str:
     return hashlib.sha256(path.encode("utf-8")).hexdigest()
 
 
-def demo_fetch(url: str, key: str):
-    """Canned VirusTotal-shaped answers for --demo only. Never touches the network."""
-    seg = url.rsplit("/", 1)[-1]
-    stats = {"malicious": 0, "suspicious": 0, "harmless": 78, "undetected": 12}
-    if seg == "198.51.100.9":
-        stats = {"malicious": 7, "suspicious": 2, "harmless": 60, "undetected": 21}
-    elif seg == demo_hash(r"C:\Demo\updater.exe"):
-        stats = {"malicious": 1, "suspicious": 1, "harmless": 55, "undetected": 15}
-    elif seg == "updates.test":
-        stats = {"malicious": 0, "suspicious": 1, "harmless": 70, "undetected": 15}
-    attrs = {"last_analysis_stats": stats, "reputation": -12 if stats["malicious"] else 0, "as_owner": "DEMO-NET",
-             "country": "ZZ", "meaningful_name": "demo file"}
-    return 200, json.dumps({"data": {"attributes": attrs}}).encode()
+def demo_fetch(req: dict):
+    """Canned answers shaped like each built-in provider's, for --demo only. Never touches the network."""
+    seg = req["url"].split("?")[0].rsplit("/", 1)[-1]
+    host = urllib.parse.urlsplit(req["url"]).hostname or ""
+    bad_ip, mid_file = "198.51.100.9", demo_hash(r"C:\Demo\updater.exe")
+    if host == "www.virustotal.com":
+        st = {"malicious": 0, "suspicious": 0, "harmless": 78, "undetected": 12}
+        if seg == bad_ip:
+            st = {"malicious": 7, "suspicious": 2, "harmless": 60, "undetected": 21}
+        elif seg == mid_file:
+            st = {"malicious": 1, "suspicious": 1, "harmless": 55, "undetected": 15}
+        elif seg == "updates.test":
+            st = {"malicious": 0, "suspicious": 1, "harmless": 70, "undetected": 15}
+        attrs = {"last_analysis_stats": st, "reputation": -12 if st["malicious"] else 0, "as_owner": "DEMO-NET",
+                 "country": "ZZ", "meaningful_name": "demo file"}
+        return 200, json.dumps({"data": {"attributes": attrs}}).encode()
+    if host == "api.abuseipdb.com":
+        ip = urllib.parse.parse_qs(urllib.parse.urlsplit(req["url"]).query).get("ipAddress", [""])[0]
+        score = 92 if ip == bad_ip else 0
+        return 200, json.dumps({"data": {"ipAddress": ip, "abuseConfidenceScore": score, "countryCode": "ZZ",
+                                         "isp": "DEMO-ISP", "totalReports": 41 if score else 0,
+                                         "usageType": "Data Center/Web Hosting/Transit"}}).encode()
+    if host == "api.greynoise.io":
+        if seg == bad_ip:
+            return 200, json.dumps({"ip": seg, "noise": True, "riot": False, "classification": "malicious", "name": "unknown"}).encode()
+        if seg == "198.51.100.7":
+            return 200, json.dumps({"ip": seg, "noise": False, "riot": True, "classification": "benign", "name": "DEMO CDN"}).encode()
+        return 404, b""
+    return 404, b""
 
+
+# ---- cache, keys ---------------------------------------------------------------------------------------
 
 class IntelCache:
-    """Local JSON cache of lookup results (indicator + VirusTotal counts + time) and the daily request counter."""
-    TTL = {"ip": 86400, "domain": 86400, "file": 7 * 86400}
+    """Local JSON cache of normalised answers (per provider) and the per-provider daily request counters."""
     MAX = 5000
+    FIELDS = ("provider", "kind", "q", "t", "status", "sev", "score", "detail", "mal", "sus", "har", "und",
+              "owner", "country", "ref", "note", "extras", "ctx")
 
     def __init__(self, path=None, clock=time.time, persist=True):
         self.path = path or os.path.join(config_dir(), "intel_cache.json")
         self.clock, self.persist = clock, persist
-        self.entries, self.usage, self.warning = {}, {"date": "", "count": 0}, None
+        self.entries, self.usage, self.warning = {}, {"date": "", "counts": {}}, None
         self._lock = threading.RLock()
+
+    @staticmethod
+    def _key(pid, kind, q):
+        return "%s|%s|%s" % (pid, kind, q)
 
     @staticmethod
     def _valid(e) -> bool:
         try:
-            return (isinstance(e, dict) and e["kind"] in ("ip", "domain", "file") and isinstance(e["q"], str)
-                    and len(e["q"]) <= 300 and isinstance(e["t"], (int, float)) and e["status"] in ("ok", "notfound")
-                    and all(isinstance(e[k], int) and not isinstance(e[k], bool) and 0 <= e[k] <= 10000
+            strs = all(isinstance(e.get(k, ""), str) for k in ("detail", "owner", "country", "ref", "note", "ctx"))
+            return (isinstance(e, dict) and isinstance(e["provider"], str) and _ID_RE.match(e["provider"]) is not None
+                    and e["kind"] in KINDS and isinstance(e["q"], str) and len(e["q"]) <= 300
+                    and isinstance(e["t"], (int, float)) and e["status"] in ("ok", "notfound") and e["sev"] in SEVERITIES
+                    and all(isinstance(e[k], int) and not isinstance(e[k], bool) and 0 <= e[k] <= 100000
                             for k in ("mal", "sus", "har", "und"))
-                    and isinstance(e.get("owner", ""), str) and isinstance(e.get("country", ""), str)
-                    and (e.get("rep") is None or isinstance(e["rep"], int)))
-        except (KeyError, TypeError):
+                    and strs and (e.get("score") is None or isinstance(e["score"], (int, float)))
+                    and isinstance(e.get("extras", {}), dict)
+                    and all(isinstance(k, str) and isinstance(v, str) for k, v in e.get("extras", {}).items()))
+        except (KeyError, TypeError, AttributeError):
             return False
 
     def load(self):
         if not self.persist:
             return
         try:
-            with open(self.path, "r", encoding="utf-8") as f:
-                raw = json.load(f)
+            raw = read_json_capped(self.path, 20_000_000)
         except FileNotFoundError:
             return
-        except (OSError, ValueError):
+        except (OSError,) + JSON_ERRORS:
             try:
                 os.replace(self.path, self.path + ".bad")
             except OSError:
                 pass
-            self.warning = "Threat-intel cache was unreadable and was set aside (intel_cache.json.bad)."
+            self.warning = "The threat-intel cache was unreadable and was set aside (intel_cache.json.bad)."
             return
-        if not isinstance(raw, dict):
+        if not isinstance(raw, dict) or raw.get("version") != 2:
             return
         u = raw.get("usage")
-        if isinstance(u, dict) and isinstance(u.get("date"), str) and isinstance(u.get("count"), int) and u["count"] >= 0:
-            self.usage = {"date": u["date"][:10], "count": min(u["count"], 10 ** 7)}
+        if isinstance(u, dict) and isinstance(u.get("date"), str) and isinstance(u.get("counts"), dict):
+            counts = {k: v for k, v in u["counts"].items() if isinstance(k, str) and _ID_RE.match(k)
+                      and isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 10 ** 7}
+            self.usage = {"date": u["date"][:10], "counts": counts}
         ents = raw.get("entries")
         if isinstance(ents, dict):
             for k, e in list(ents.items())[:self.MAX]:
-                if self._valid(e) and k == e["kind"] + ":" + e["q"]:
-                    e.setdefault("rep", None)
-                    e.setdefault("note", "")
-                    self.entries[k] = {f: e.get(f) for f in RESULT_FIELDS}
+                if self._valid(e) and k == self._key(e["provider"], e["kind"], e["q"]):
+                    e.setdefault("score", None)
+                    e.setdefault("extras", {})
+                    self.entries[k] = {f: e.get(f, "" if f in ("detail", "owner", "country", "ref", "note", "ctx") else None)
+                                       for f in self.FIELDS}
 
     def _today(self) -> str:
         return time.strftime("%Y-%m-%d", time.localtime(self.clock()))
 
-    def get(self, kind, value):
+    def get(self, p, kind, value):
         with self._lock:
-            e = self.entries.get(kind + ":" + value)
-            if e and self.clock() - e["t"] < self.TTL[kind]:
+            e = self.entries.get(self._key(p.id, kind, value))
+            if e and self.clock() - e["t"] < p.ttl_seconds(kind):
                 return dict(e)
         return None
 
-    def peek(self, kind, value):
+    def peek(self, pid, kind, value):
         with self._lock:
-            e = self.entries.get(kind + ":" + value)
+            e = self.entries.get(self._key(pid, kind, value))
             return dict(e) if e else None
+
+    def peek_all(self, kind, value):
+        with self._lock:
+            return [dict(e) for e in self.entries.values() if e["kind"] == kind and e["q"] == value]
 
     def put(self, res):
         if res.get("status") not in ("ok", "notfound"):
@@ -2147,31 +2800,39 @@ class IntelCache:
             if len(self.entries) >= self.MAX:
                 for k in sorted(self.entries, key=lambda k: self.entries[k]["t"])[:self.MAX // 10]:
                     del self.entries[k]
-            self.entries[res["kind"] + ":" + res["q"]] = {f: res.get(f) for f in RESULT_FIELDS}
+            self.entries[self._key(res["provider"], res["kind"], res["q"])] = {f: res.get(f) for f in self.FIELDS}
 
-    def used_today(self) -> int:
+    def used_today(self, pid) -> int:
         with self._lock:
-            return self.usage["count"] if self.usage["date"] == self._today() else 0
+            return self.usage["counts"].get(pid, 0) if self.usage["date"] == self._today() else 0
 
-    def bump(self):
+    def total_used_today(self) -> int:
+        with self._lock:
+            return sum(self.usage["counts"].values()) if self.usage["date"] == self._today() else 0
+
+    def bump(self, pid):
         with self._lock:
             today = self._today()
             if self.usage["date"] != today:
-                self.usage = {"date": today, "count": 0}
-            self.usage["count"] += 1
+                self.usage = {"date": today, "counts": {}}
+            self.usage["counts"][pid] = self.usage["counts"].get(pid, 0) + 1
 
-    def recent(self, n=500):
+    def all(self):
         with self._lock:
-            return sorted((dict(e) for e in self.entries.values()), key=lambda e: e["t"], reverse=True)[:n]
+            return [dict(e) for e in self.entries.values()]
+
+    def recent(self, n=1000):
+        return sorted(self.all(), key=lambda e: e["t"], reverse=True)[:n]
 
     def save(self):
         if not self.persist:
             return True
         with self._lock:
-            data = {"version": 1, "usage": dict(self.usage), "entries": dict(self.entries)}
+            data = {"version": 2, "usage": {"date": self.usage["date"], "counts": dict(self.usage["counts"])},
+                    "entries": dict(self.entries)}
         tmp = None
         try:
-            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            _ensure_private_dir(os.path.dirname(self.path))
             fd, tmp = tempfile.mkstemp(dir=os.path.dirname(self.path), suffix=".tmp")
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(data, f)
@@ -2219,30 +2880,31 @@ def _dpapi(data: bytes, protect: bool) -> bytes:
 
 
 class KeyStore:
-    """Stores the API key in its own file, never in config.json. DPAPI-encrypted on Windows; elsewhere only base64
-    (not encryption) with owner-only file permissions. The key is never logged, exported or shown."""
+    """API keys, one per provider, in their own file (never in config.json). DPAPI-encrypted on Windows; elsewhere
+    only base64 with owner-only permissions (not encryption). Keys are never logged, exported or shown."""
 
     def __init__(self, path=None):
-        self.path = path or os.path.join(config_dir(), "vt_key.json")
+        self.path = path or os.path.join(config_dir(), "keys.json")
 
     @property
     def scheme(self) -> str:
         return "dpapi" if os.name == "nt" else "plain"
 
-    def exists(self) -> bool:
-        return os.path.isfile(self.path)
+    def _read(self) -> dict:
+        try:
+            d = read_json_capped(self.path)
+            keys = d.get("keys") if isinstance(d, dict) else None
+            return {k: v for k, v in keys.items() if isinstance(k, str) and _ID_RE.match(k) and isinstance(v, dict)} \
+                if isinstance(keys, dict) else {}
+        except (OSError, AttributeError) + JSON_ERRORS:
+            return {}
 
-    def save(self, key: str):
-        if not valid_api_key(key):
-            raise ValueError("That does not look like a VirusTotal API key (letters and digits only).")
-        raw = key.encode("ascii")
-        blob = _dpapi(raw, True) if self.scheme == "dpapi" else raw
-        data = {"v": 1, "scheme": self.scheme, "data": base64.b64encode(blob).decode("ascii")}
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+    def _write(self, keys: dict):
+        _ensure_private_dir(os.path.dirname(self.path))
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(self.path), suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(data, f)
+                json.dump({"v": 2, "keys": keys}, f)
                 f.flush()
                 os.fsync(f.fileno())
             if os.name != "nt":
@@ -2255,10 +2917,28 @@ class KeyStore:
                 pass
             raise
 
-    def load(self):
+    def ids(self):
+        return sorted(self._read())
+
+    def exists(self, pid) -> bool:
+        return pid in self._read()
+
+    def save(self, pid, key: str):
+        if not _ID_RE.match(pid or ""):
+            raise ValueError("Unknown provider.")
+        if not valid_api_key(key):
+            raise ValueError("That does not look like an API key (8-256 letters, digits or . _ ~ + / = : -, no spaces).")
+        raw = key.encode("ascii")
+        blob = _dpapi(raw, True) if self.scheme == "dpapi" else raw
+        keys = self._read()
+        keys[pid] = {"scheme": self.scheme, "data": base64.b64encode(blob).decode("ascii")}
+        self._write(keys)
+
+    def load(self, pid):
         try:
-            with open(self.path, "r", encoding="utf-8") as f:
-                d = json.load(f)
+            d = self._read().get(pid)
+            if not d:
+                return None
             blob = base64.b64decode(d["data"], validate=True)
             if d.get("scheme") == "dpapi":
                 if os.name != "nt":
@@ -2266,18 +2946,37 @@ class KeyStore:
                 blob = _dpapi(blob, False)
             key = blob.decode("ascii")
             return key if valid_api_key(key) else None
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, KeyError, TypeError) + JSON_ERRORS:
             return None
 
-    def clear(self):
-        try:
-            os.remove(self.path)
-        except FileNotFoundError:
-            pass
+    def clear(self, pid):
+        keys = self._read()
+        if pid in keys:
+            del keys[pid]
+            if keys:
+                self._write(keys)
+            else:
+                try:
+                    os.remove(self.path)
+                except FileNotFoundError:
+                    pass
+
+
+# ---- the lookup service ----------------------------------------------------------------------------
+
+class _Worker:
+    def __init__(self, provider):
+        self.p = provider
+        self.jobs, self.pending, self.thread = queue.PriorityQueue(), set(), None
+        self.last_call = self.backoff_until = 0.0
+        self.key_rejected, self.dead = False, False
+        self.status = "Ready"
+        self.rpm, self.daily = provider.rpm, provider.daily
 
 
 class IntelService:
-    """Background lookups: one worker thread, bounded priority queue, rate limit, daily cap, cache, no redirects."""
+    """Per-provider worker threads (bounded queue, rate limit, daily cap, back-off), a shared file-hash thread and
+    one local cache. Only these threads can use the network, and only for providers the user enabled."""
     MAX_QUEUE = 200
 
     def __init__(self, cache, results, clock=time.time, wait=None, fetch=None, hash_fn=None):
@@ -2285,62 +2984,133 @@ class IntelService:
         self.hash_fn = hash_fn or sha256_file
         self.stop_evt = threading.Event()
         self._wait = wait or (lambda s: self.stop_evt.wait(s))
-        self.jobs = queue.PriorityQueue()
-        self._seq, self._pending, self._lock = 0, set(), threading.Lock()
-        self.key, self.rpm, self.daily = None, 4, 500
-        self.last_call = self.backoff_until = 0.0
-        self.key_rejected = False
+        self.providers, self.settings, self.keys, self.workers = {}, {}, {}, {}
+        self.master = False
         self.interval_override = None  # demo/tests only
-        self.status, self.thread, self._memo = "Off", None, {}
+        self._seq, self._lock = 0, threading.Lock()
+        self.hash_q, self.hash_thread, self._memo = queue.Queue(maxsize=500), None, {}
 
-    def configure(self, key, rpm, daily):
-        if key != self.key:
-            self.key_rejected = False
-        self.key, self.rpm, self.daily = key, max(1, min(60, int(rpm))), max(1, int(daily))
+    # -- configuration
+    def configure(self, providers, settings, keys, master):
+        with self._lock:
+            self.providers, self.settings, self.keys, self.master = dict(providers), dict(settings), dict(keys), bool(master)
+            for pid in list(self.workers):
+                if pid not in self.providers:
+                    self.workers[pid].dead = True
+                    del self.workers[pid]
+            for pid, p in self.providers.items():
+                w = self.workers.get(pid)
+                if w is None or w.p is not p:
+                    if w is not None:
+                        w.dead = True
+                    w = self.workers[pid] = _Worker(p)
+                st = self.settings.get(pid, {})
+                w.rpm = max(1, min(60, int(st.get("rpm") or p.rpm)))
+                w.daily = max(1, int(st.get("daily") or p.daily))
+                if w.key_rejected and self.keys.get(pid) != getattr(w, "_key_seen", None):
+                    w.key_rejected = False
+                w._key_seen = self.keys.get(pid)
+
+    def usable(self, pid) -> bool:
+        p, w = self.providers.get(pid), self.workers.get(pid)
+        st = self.settings.get(pid, {})
+        return bool(self.master and p is not None and w is not None and st.get("enabled") and not w.key_rejected
+                    and (self.keys.get(pid) or not p.key_required))
+
+    def active(self, kind):
+        return [p for pid, p in self.providers.items() if kind in p.urls and self.usable(pid)]
 
     def queue_size(self) -> int:
-        return self.jobs.qsize()
+        return sum(w.jobs.qsize() for w in self.workers.values())
 
+    def status_of(self, pid) -> str:
+        w = self.workers.get(pid)
+        if w is None:
+            return "Unknown"
+        st = self.settings.get(pid, {})
+        if not self.master or not st.get("enabled"):
+            return "Off"
+        if self.providers[pid].key_required and not self.keys.get(pid):
+            return "Needs an API key"
+        return w.status
+
+    def _emit(self, res):
+        try:
+            self.results.put_nowait(res)
+        except queue.Full:
+            pass  # the GUI is far behind; dropping a display update is better than stalling a worker
+
+    # -- submitting work
     def submit(self, kind, value, ctx="", manual=False) -> str:
-        if kind != "path":
-            hit = self.cache.get(kind, value)
-            if hit is not None:
-                if manual:
-                    self.results.put(dict(hit, ctx=ctx, cached=True))
-                return "cached"
-        key = (kind, value)
+        outcomes = [self._submit_one(p, kind, value, ctx, manual) for p in self.active(kind)]
+        if not outcomes:
+            return "none"
+        for want in ("queued", "duplicate", "full"):
+            if want in outcomes:
+                return want
+        return "cached"
+
+    def _submit_one(self, p, kind, value, ctx, manual):
+        hit = self.cache.get(p, kind, value)
+        if hit is not None:
+            if manual:
+                self._emit(dict(hit, ctx=ctx or hit.get("ctx", ""), cached=True))
+            return "cached"
+        w = self.workers[p.id]
         with self._lock:
-            if key in self._pending:
+            key = (kind, value)
+            if key in w.pending:
                 return "duplicate"
-            if not manual and self.jobs.qsize() >= self.MAX_QUEUE:
+            if not manual and w.jobs.qsize() >= self.MAX_QUEUE:
                 return "full"
-            self._pending.add(key)
+            w.pending.add(key)
             self._seq += 1
-            self.jobs.put((0 if manual else 1, self._seq, kind, value, ctx, 0))
+            w.jobs.put((0 if manual else 1, self._seq, kind, value, ctx, 0))
         return "queued"
 
+    def submit_path(self, path, ctx="") -> str:
+        if not self.active("file"):
+            return "none"
+        if not (os.path.isabs(path) or ntpath.isabs(path)):
+            return "skipped"  # only full paths the OS reported; never a relative one
+        try:
+            self.hash_q.put_nowait((path, ctx))
+            return "queued"
+        except queue.Full:
+            return "full"
+
+    # -- threads
     def start(self):
-        if self.thread and self.thread.is_alive():
-            return
         self.stop_evt.clear()
-        self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
-        self.status = "Ready"
+        for pid, w in self.workers.items():
+            if w.thread is None or not w.thread.is_alive():
+                w.thread = threading.Thread(target=self._run, args=(pid, w), daemon=True)
+                w.thread.start()
+        if self.hash_thread is None or not self.hash_thread.is_alive():
+            self.hash_thread = threading.Thread(target=self._run_hash, daemon=True)
+            self.hash_thread.start()
 
     def stop(self):
         self.stop_evt.set()
-        self.status = "Off"
 
-    def _run(self):
-        while not self.stop_evt.is_set():
+    def _run(self, pid, w):
+        while not self.stop_evt.is_set() and not w.dead:
             try:
-                item = self.jobs.get(timeout=0.5)
+                item = w.jobs.get(timeout=0.5)
             except queue.Empty:
                 continue
             try:
-                self.process(item)
+                self.process(pid, item)
             except Exception as e:  # never let a bad job kill the worker
-                self.status = "Error: %s" % type(e).__name__
+                w.status = "Error: %s" % type(e).__name__
+
+    def _run_hash(self):
+        while not self.stop_evt.is_set():
+            try:
+                path, ctx = self.hash_q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            self.process_path(path, ctx)
 
     def _hash(self, path):
         try:
@@ -2360,60 +3130,118 @@ class IntelService:
             self._memo[path] = (sig, sha)
         return sha
 
-    def process(self, item):
+    def process_path(self, path, ctx):
+        sha = self._hash(path)
+        if sha:
+            return self.submit("file", sha, ctx or ntpath.basename(path))
+        return "skipped"
+
+    def process(self, pid, item):
         prio, seq, kind, value, ctx, attempts = item
-        pkey, requeued = (kind, value), False
+        w, p = self.workers.get(pid), self.providers.get(pid)
+        requeued = False
         try:
-            if kind == "path":
-                sha = self._hash(value)
-                if not sha:
-                    self.status = "Skipped an unreadable file"
-                    return None
-                kind, value, ctx = "file", sha, ctx or ntpath.basename(value)
-            hit = self.cache.get(kind, value)
-            if hit is not None:
-                self.results.put(dict(hit, ctx=ctx))
-                return hit
-            if not self.key or self.key_rejected:
-                self.status = "API key rejected by VirusTotal" if self.key_rejected else "No valid API key"
+            if w is None or p is None or w.dead:
                 return None
-            if self.cache.used_today() >= self.daily:
-                self.status = "Daily limit reached"
-                stub = parse_vt_response(kind, value, -1, b"", self.clock())
-                stub["status"] = "dailylimit"
-                self.results.put(dict(stub, ctx=ctx))
+            hit = self.cache.get(p, kind, value)
+            if hit is not None:
+                self._emit(dict(hit, ctx=ctx or hit.get("ctx", "")))
+                return hit
+            if not self.usable(pid):
+                w.status = "API key rejected" if w.key_rejected else "Off"
+                return None
+            if self.cache.used_today(pid) >= w.daily:
+                w.status = "Daily limit reached"
+                stub = parse_provider_response(p, kind, value, -1, b"", self.clock())
+                stub["status"], stub["ctx"] = "dailylimit", ctx
+                self._emit(stub)
                 return stub
             now = self.clock()
-            gap = 60.0 / self.rpm if self.interval_override is None else self.interval_override
-            wait = max(0.0, self.last_call + gap - now, self.backoff_until - now)
+            gap = 60.0 / w.rpm if self.interval_override is None else self.interval_override
+            wait = max(0.0, w.last_call + gap - now, w.backoff_until - now)
             if wait > 0 and self._wait(wait):
                 return None  # stopping
-            res = parse_vt_response(kind, value, *(self.fetch or default_fetch)(vt_url(kind, value), self.key), self.clock())
-            self.last_call = self.clock()
-            self.cache.bump()
+            req = build_request(p, kind, value, self.keys.get(pid))
+            status, body = (self.fetch or default_fetch)(req)
+            res = parse_provider_response(p, kind, value, status, body, self.clock())
+            res["ctx"] = ctx
+            w.last_call = self.clock()
+            self.cache.bump(pid)
             if res["status"] == "ratelimited":
-                self.backoff_until = self.clock() + 60.0
+                w.backoff_until = self.clock() + 60.0
                 if attempts < 2:
-                    self.status = "Rate limited by VirusTotal; retrying in 60 s"
-                    self.jobs.put((prio, seq, pkey[0], pkey[1], ctx, attempts + 1))
+                    w.status = "Rate limited; retrying in 60 s"
+                    w.jobs.put((prio, seq, kind, value, ctx, attempts + 1))
                     requeued = True
                     self.cache.save()
                     return res
             elif res["status"] == "badkey":
-                self.key_rejected = True
-                self.status = "API key rejected by VirusTotal"
+                w.key_rejected = True
+                w.status = "API key rejected"
             elif res["status"] in ("ok", "notfound"):
                 self.cache.put(res)
-                self.status = "OK"
+                w.status = "OK"
             else:
-                self.status = "Lookup failed: " + (res["note"] or "unknown error")
+                w.status = "Lookup failed: " + (res["note"] or "unknown error")
             self.cache.save()
-            self.results.put(dict(res, ctx=ctx))
+            self._emit(res)
             return res
         finally:
-            if not requeued:
+            if not requeued and w is not None:
                 with self._lock:
-                    self._pending.discard(pkey)
+                    w.pending.discard((kind, value))
+
+
+# ---- dashboard numbers (pure) -------------------------------------------------------------------------
+
+def aggregate_findings(results):
+    """Group per-provider results by indicator. Each group: worst severity, who flagged it, software it was seen with."""
+    groups = {}
+    for r in results:
+        k = (r["kind"], r["q"])
+        g = groups.get(k)
+        if g is None:
+            g = groups[k] = {"kind": r["kind"], "q": r["q"], "t": r["t"], "results": {}, "ctx": set()}
+        g["results"][r["provider"]] = r
+        g["t"] = max(g["t"], r["t"])
+        if r.get("ctx"):
+            g["ctx"].add(r["ctx"])
+    out = []
+    for g in groups.values():
+        oks = [r for r in g["results"].values() if r["status"] == "ok"]
+        g["sev"] = worst_severity([r["sev"] for r in oks]) if oks else "Unknown"
+        g["flagged_by"] = sorted(r["provider"] for r in oks if r["sev"] in FLAGGED)
+        g["ok_count"] = len(oks)
+        out.append(g)
+    out.sort(key=lambda g: g["t"], reverse=True)
+    return out
+
+
+def intel_summary(groups, now, hours=24):
+    counts = {s: 0 for s in SEVERITIES}
+    start = int(now // 3600) - (hours - 1)
+    checked, flagged = [0] * hours, [0] * hours
+    software = {}
+    for g in groups:
+        counts[g["sev"]] += 1
+        idx = int(g["t"] // 3600) - start
+        if 0 <= idx < hours:
+            checked[idx] += 1
+            if g["sev"] in FLAGGED:
+                flagged[idx] += 1
+        for c in g["ctx"]:
+            if c in PSEUDO_CTX:
+                continue
+            s = software.setdefault(c, {"checked": 0, "flagged": 0, "worst": "Unknown", "flagged_items": []})
+            s["checked"] += 1
+            if g["sev"] in FLAGGED:
+                s["flagged"] += 1
+                s["flagged_items"].append((g["q"], g["sev"]))
+            s["worst"] = worst_severity([s["worst"], g["sev"]])
+    top = sorted((g for g in groups if g["sev"] in FLAGGED),
+                 key=lambda g: (SEV_RANK[g["sev"]], len(g["flagged_by"]), g["t"]), reverse=True)[:8]
+    return {"counts": counts, "total": len(groups), "flagged_total": sum(counts[s] for s in FLAGGED),
+            "checked_hourly": checked, "flagged_hourly": flagged, "top": top, "software": software}
 
 
 # --------------------------------------------------------------------------
@@ -2421,27 +3249,82 @@ class IntelService:
 # --------------------------------------------------------------------------
 
 THEMES = {
-    "light": dict(bg="#e8eaee", panel="#ffffff", field="#f1f3f6", border="#cfd4db", fg="#14171a", muted="#5a6270",
-                  sel="#cfe3ff", selfg="#000000", head="#e3e6eb", thumb="#bcc2cb", btn="#e3e6eb", btn_hover="#d0e2fb", btn_off="#eef0f3",
-                  accent="#0b5cad", accent_hover="#094a8c", accent_fg="#ffffff", series2="#b45309", bad="#ffd0d0",
-                  sevhigh="#ffd5d5", sevlow="#ffe8c2", sevrev="#fff6c9",
-                  tags=dict(tcp="#eef6ff", udp="#eefaf0", dns="#e0f3ff", icmp="#fff3dc", arp="#f5eaff",
-                            other="#ffffff", err="#ffdede")),
-    # "true dark": pure black window, near-black cards
-    "dark": dict(bg="#000000", panel="#0c0c0d", field="#161617", border="#2a2a2d", fg="#ececec", muted="#9a9aa0",
-                 sel="#1e4a7a", selfg="#ffffff", head="#1b1b1e", thumb="#3b3b42", btn="#1b1b1e", btn_hover="#2b2b30", btn_off="#111112",
-                 accent="#4da3ff", accent_hover="#79b9ff", accent_fg="#000000", series2="#ffb04d", bad="#4a1f1f",
-                 sevhigh="#3d1313", sevlow="#33260d", sevrev="#2e2a0d",
-                 tags=dict(tcp="#0f1a26", udp="#0e1c12", dns="#0c1d27", icmp="#241c0c", arp="#1c1426",
-                           other="#0c0c0d", err="#2a1212")),
+    # Frutiger Aero: light sky / soft aqua glass, ocean-blue accent, emerald secondary
+    "light": dict(bg="#eaf8fc", panel="#f7fcfe", field="#e2f5f8", border="#b4e0e9", fg="#063b52", muted="#456b7e",
+                  sel="#bfeaf3", selfg="#063b52", head="#d7f4f3", thumb="#9fd3dd", btn="#e0f4f7", btn_hover="#c3e9f0", btn_off="#edf7f9",
+                  accent="#0077b6", accent_hover="#005f92", accent_fg="#ffffff", series2="#00a878", bad="#ffd7d2",
+                  sevhigh="#ffd9d6", sevlow="#ffe9c4", sevrev="#fff5c9", sevnone="#d8f5e6",
+                  hi="#ffffff", side="#00608f", side_hover="#0a7ab0", side_fg="#ffffff", side_muted="#bfe6f0",
+                  nav_sel="#e8f9fc", nav_selfg="#063b52", ok="#00875a", warn="#b45309", live="#00a878",
+                  sevcol={"High": "#d93025", "Low": "#b85200", "Review": "#8f6700", "None": "#00875a", "Unknown": "#56717f"},
+                  tags=dict(tcp="#eaf6ff", udp="#e8f9ee", dns="#dcf3fb", icmp="#fff3dc", arp="#f1e9ff",
+                            other="#f7fcfe", err="#ffdede")),
+    # dark: deep ocean window, dark-blue glass panels, cyan accent
+    "dark": dict(bg="#061b2b", panel="#0a3045", field="#0d3a52", border="#1d5a73", fg="#e6f7fb", muted="#8fb9c9",
+                 sel="#0f5c7a", selfg="#ffffff", head="#0d3d57", thumb="#1f6a85", btn="#0d3d57", btn_hover="#14566f", btn_off="#08283b",
+                 accent="#39d9e8", accent_hover="#72e6f0", accent_fg="#04222d", series2="#72d572", bad="#4a1f1f",
+                 sevhigh="#4a1c20", sevlow="#46300f", sevrev="#3d3a10", sevnone="#0b3d33",
+                 hi="#3f8fa8", side="#04141f", side_hover="#0c3249", side_fg="#e6f7fb", side_muted="#8fb9c9",
+                 nav_sel="#0f5c7a", nav_selfg="#ffffff", ok="#72d572", warn="#ffb04d", live="#72d572",
+                 sevcol={"High": "#ff6b6b", "Low": "#ffa94d", "Review": "#ffd43b", "None": "#72d572", "Unknown": "#8fb9c9"},
+                 tags=dict(tcp="#0a2c42", udp="#0a3330", dns="#0b3a4a", icmp="#33290f", arp="#271f3d",
+                           other="#0a3045", err="#3d1a1d")),
 }
 SCOPE_NOTE = "Scope: this PC only"
 
 
-def round_rect(cv, x1, y1, x2, y2, r, **kw):
-    pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2, x2 - r, y2,
-           x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
-    return cv.create_polygon(pts, smooth=True, **kw)
+# ---- rounded widgets ---------------------------------------------------------------------------------
+# Tk's canvas has no anti-aliasing, so a polygon-drawn rounded rectangle looks jagged. Instead, each rounded
+# widget is built from straight rectangles plus four small anti-aliased corner images (generated here, cached per
+# colour set). Resizing only moves a few items; nothing is rebuilt.
+
+def _rgb(c):
+    c = c.lstrip("#")
+    return int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16)
+
+
+def _blend(a, b, t):
+    return tuple(round(a[i] + (b[i] - a[i]) * t) for i in range(3))
+
+
+def corner_rows(r, fill, edge, bg, bw=1):
+    """Top-left corner, r x r pixels, as rows of '#rrggbb': the rounded outline anti-aliased against `bg`."""
+    f, e, b = _rgb(fill), _rgb(edge), _rgb(bg)
+    rows = []
+    for j in range(r):
+        row = []
+        for i in range(r):
+            d = math.hypot(i + 0.5 - r, j + 0.5 - r)
+            outer = min(1.0, max(0.0, r - d + 0.5))
+            inner = min(1.0, max(0.0, r - bw - d + 0.5))
+            row.append("#%02x%02x%02x" % _blend(_blend(b, e, outer), f, inner))
+        rows.append(row)
+    return rows
+
+
+def corner_images(root, r, fill, edge, bg, bw=1):
+    """Four PhotoImages (top-left, top-right, bottom-left, bottom-right), cached on the Tk root."""
+    cache = root.__dict__.setdefault("_corner_cache", {})
+    key = (r, fill, edge, bg, bw)
+    if key not in cache:
+        if len(cache) > 300:
+            cache.clear()
+        rows, imgs = corner_rows(r, fill, edge, bg, bw), []
+        for flip_x, flip_y in ((False, False), (True, False), (False, True), (True, True)):
+            src = rows[::-1] if flip_y else rows
+            data = " ".join("{" + " ".join(rw[::-1] if flip_x else rw) + "}" for rw in src)
+            img = tk.PhotoImage(master=root, width=r, height=r)
+            img.put(data)
+            imgs.append(img)
+        cache[key] = imgs
+    return cache[key]
+
+
+def ui_scale(widget) -> float:
+    try:
+        return max(1.0, widget.winfo_fpixels("1i") / 96.0)
+    except tk.TclError:
+        return 1.0
 
 
 def _register(widget):
@@ -2450,42 +3333,97 @@ def _register(widget):
         reg.append(widget)
 
 
-class Card(tk.Frame):
+class _RoundedShape:
+    """Mixin for a canvas that draws an anti-aliased rounded rectangle: edge rects, fill rects, four corner sprites."""
+
+    def _shape_init(self, radius):
+        self._r = radius
+        self._ids = None
+        self._imgs = None
+        self._size = (0, 0)
+        self._paint = None
+
+    def _shape_layout(self, w, h, force=False):
+        r = max(2, min(self._r, w // 2, h // 2))
+        if (w, h, r) == getattr(self, "_laid", None) and not force:
+            return
+        self._laid = (w, h, r)
+        self._size = (w, h)
+        bw = self._paint[3] if self._paint else 1
+        c = self._canvas_for_shape()
+        geo = [(r, 0, w - r, h), (0, r, w, h - r),                                  # edge colour: middle band, side bands
+               (r, bw, w - r, h - bw), (bw, r, w - bw, h - r)]                       # fill colour, inset by the border
+        corners = [(0, 0), (w - r, 0), (0, h - r), (w - r, h - r)]
+        if self._ids is None:
+            self._ids = [c.create_rectangle(*g, width=0, outline="") for g in geo]
+            self._cid = [c.create_image(x, y, anchor="nw") for x, y in corners]
+        else:
+            for i, g in zip(self._ids, geo):
+                c.coords(i, *g)
+            for i, (x, y) in zip(self._cid, corners):
+                c.coords(i, x, y)
+        self._shape_paint()
+
+    def _shape_paint(self):
+        if self._ids is None or not self._paint:
+            return
+        fill, edge, bg, bw = self._paint
+        c = self._canvas_for_shape()
+        r = self._laid[2]
+        c.itemconfigure(self._ids[0], fill=edge)
+        c.itemconfigure(self._ids[1], fill=edge)
+        c.itemconfigure(self._ids[2], fill=fill)
+        c.itemconfigure(self._ids[3], fill=fill)
+        self._imgs = corner_images(self._nametowidget("."), r, fill, edge, bg, bw)
+        for cid, img in zip(self._cid, self._imgs):
+            c.itemconfigure(cid, image=img)
+
+
+class Card(tk.Frame, _RoundedShape):
     """A rounded panel. Put children in card.body. Sizes itself to its content."""
 
-    def __init__(self, parent, pad=12, radius=14):
+    def __init__(self, parent, pad=12, radius=None):
         super().__init__(parent, bd=0, highlightthickness=0)
-        self.radius, self.colors, self._shape = radius, THEMES["light"], None
+        s = ui_scale(self)
+        self.colors = THEMES["light"]
+        self._shape_init(radius or max(6, round(11 * s)))
         self._cv = tk.Canvas(self, bd=0, highlightthickness=0)
         self._cv.place(x=0, y=0, relwidth=1, relheight=1)
+        self._hl = None  # glossy highlight along the top edge (the "glass" look)
         self.body = ttk.Frame(self, style="Card.TFrame")
+        pad = max(pad, self._r // 2 + 2)  # content never touches the curved corners
         self.body.pack(fill="both", expand=True, padx=pad, pady=pad)
-        self._cv.bind("<Configure>", self._draw)
+        self._cv.bind("<Configure>", self._on_cfg)
         _register(self)
         self.apply(self.colors)
 
-    def _draw(self, _e=None):
-        w, h = self._cv.winfo_width(), self._cv.winfo_height()
-        if w < 8 or h < 8:
-            return
-        if self._shape:
-            self._cv.delete(self._shape)
-        self._shape = round_rect(self._cv, 1, 1, w - 2, h - 2, self.radius, fill=self.colors["panel"],
-                                 outline=self.colors["border"])
+    def _canvas_for_shape(self):
+        return self._cv
+
+    def _on_cfg(self, e):
+        if e.width >= 8 and e.height >= 8:
+            self._shape_layout(e.width, e.height)
+            if self._hl is None:
+                self._hl = self._cv.create_line(0, 0, 0, 0, width=1, fill=self.colors["hi"])
+            self._cv.coords(self._hl, self._r, 1, e.width - self._r, 1)
 
     def apply(self, t):
         self.colors = t
         self.configure(bg=t["bg"])
         self._cv.configure(bg=t["bg"])
-        self._draw()
+        self._paint = (t["panel"], t["border"], t["bg"], 1)
+        self._shape_paint()
+        if self._hl is not None:
+            self._cv.itemconfigure(self._hl, fill=t["hi"])
 
 
-class RButton(tk.Canvas):
+class RButton(tk.Canvas, _RoundedShape):
     """Rounded button with hover, pressed, disabled and keyboard-focus states (Space/Enter activate)."""
 
-    def __init__(self, parent, text, command=None, kind="normal", on="panel"):
+    def __init__(self, parent, text, command=None, kind="normal", on="panel", anchor="center"):
         super().__init__(parent, highlightthickness=0, bd=0, takefocus=1)
-        self.text, self.command, self.kind, self.on = text, command, kind, on
+        self.text, self.command, self.kind, self.on, self.anchor = text, command, kind, on, anchor
+        self._gloss = None
         self.colors = THEMES["light"]
         self._font = tkfont.nametofont("TkDefaultFont")
         self._bold = self._font.copy()
@@ -2493,42 +3431,65 @@ class RButton(tk.Canvas):
         self._hover = self._down = self._focus = self._disabled = False
         ls = self._font.metrics("linespace")
         pad = int(ls * 0.8)
+        self._shape_init(max(4, round(8 * ui_scale(self))))
         self.configure(width=self._bold.measure(text) + 2 * pad, height=ls + int(ls * 0.7))
+        self._tid = None
         for ev, fn in (("<Enter>", self._enter), ("<Leave>", self._leave), ("<ButtonPress-1>", self._press),
                        ("<ButtonRelease-1>", self._release), ("<FocusIn>", self._fin), ("<FocusOut>", self._fout),
-                       ("<space>", self._key), ("<Return>", self._key), ("<Configure>", lambda e: self._draw())):
+                       ("<space>", self._key), ("<Return>", self._key), ("<Configure>", self._on_cfg)):
             self.bind(ev, fn)
         _register(self)
-        self._draw()
+        self._restyle()
+        self._on_cfg(None)
+
+    def _canvas_for_shape(self):
+        return self
+
+    def _on_cfg(self, _e):
+        w = self.winfo_width() if self.winfo_width() > 1 else int(self.cget("width"))
+        h = self.winfo_height() if self.winfo_height() > 1 else int(self.cget("height"))
+        self._shape_layout(w, h)
+        r = self._laid[2]
+        if self._gloss is None:  # reflective upper half; created before the label so the text stays on top
+            self._gloss = self.create_rectangle(0, 0, 0, 0, width=0, outline="")
+        self.coords(self._gloss, r, 2, max(r + 1, w - r), max(4, h // 2))
+        if self._tid is None:
+            self._tid = self.create_text(0, 0, text=self.text)
+        if self.anchor == "w":
+            self.itemconfigure(self._tid, anchor="w")
+            self.coords(self._tid, max(10, int(self._font.metrics("linespace") * 0.9)), h / 2)
+        else:
+            self.coords(self._tid, w / 2, h / 2)
+        self._restyle()
 
     def _enter(self, _e):
         self._hover = True
-        self._draw()
+        self._restyle()
 
     def _leave(self, _e):
         self._hover = self._down = False
-        self._draw()
+        self._restyle()
 
     def _press(self, _e):
         if not self._disabled:
             self.focus_set()
             self._down = True
-            self._draw()
+            self._restyle()
 
     def _release(self, e):
         was = self._down
         self._down = False
-        self._draw()
+        self._restyle()
         if was and 0 <= e.x <= self.winfo_width() and 0 <= e.y <= self.winfo_height():
             self.invoke()
 
     def _fin(self, _e):
         self._focus = True
-        self._draw()
+        self._restyle()
 
     def _fout(self, _e):
         self._focus = False
-        self._draw()
+        self._restyle()
 
     def _key(self, _e):
         self.invoke()
@@ -2546,11 +3507,76 @@ class RButton(tk.Canvas):
                 self._disabled = True
             elif s == "!disabled":
                 self._disabled = False
-        self._draw()
+        self._restyle()
 
     def set_kind(self, kind):
         self.kind = kind
-        self._draw()
+        self._restyle()
+
+    def set_text(self, text):
+        self.text = text
+        if self._tid is not None:
+            self.itemconfigure(self._tid, text=text)
+
+    def apply(self, t):
+        self.colors = t
+        self._restyle()
+
+    def _restyle(self):
+        c = self.colors
+        bg = c["panel"] if self.on == "panel" else c["side"] if self.on == "side" else c["bg"]
+        self.configure(bg=bg)
+        glossy = True
+        if self._disabled:
+            fill, fg, edge = c["btn_off"], c["muted"], c["border"]
+            glossy = False
+        elif self.kind in ("primary", "tabsel"):
+            fill = c["accent_hover"] if (self._hover or self._down) else c["accent"]
+            fg, edge = c["accent_fg"], fill
+        elif self.kind == "nav":
+            fill = c["side_hover"] if (self._hover or self._down) else c["side"]
+            fg, edge, glossy = c["side_fg"], fill, False
+        elif self.kind == "navsel":
+            fill, fg, edge = c["nav_sel"], c["nav_selfg"], c["nav_sel"]
+        elif self.kind == "flat":
+            glossy = False
+            fill = c["btn_hover"] if (self._hover or self._down) else bg
+            fg, edge = c["fg"], fill
+        else:
+            fill = c["btn_hover"] if (self._hover or self._down) else c["btn"]
+            fg, edge = c["fg"], c["border"]
+        bw = 1
+        if self._focus and not self._disabled:
+            edge, bw = c["accent"], 2
+        changed_bw = bool(self._paint) and self._paint[3] != bw
+        self._paint = (fill, edge, bg, bw)
+        if changed_bw and self._ids is not None:
+            self._shape_layout(*self._size, force=True)
+        self._shape_paint()
+        if self._gloss is not None:
+            if glossy:
+                self.itemconfigure(self._gloss, state="normal", fill="#%02x%02x%02x" % _blend(_rgb(fill), _rgb(c["hi"]), 0.22))
+            else:
+                self.itemconfigure(self._gloss, state="hidden")
+        if self._tid is not None:
+            self.itemconfigure(self._tid, fill=fg, font=self._bold if self.kind in ("primary", "tabsel", "navsel") else self._font)
+
+
+class SideArt(tk.Canvas):
+    """Static sidebar decoration: kind="logo" = glossy droplet mark + product name, kind="bubbles" = a few quiet
+    translucent-looking bubbles. Drawn once per size/theme change; nothing animates."""
+
+    BUBBLES = ((0.22, 0.78, 20), (0.55, 0.52, 11), (0.74, 0.86, 14), (0.38, 0.30, 7), (0.82, 0.22, 9))
+
+    def __init__(self, parent, kind):
+        super().__init__(parent, highlightthickness=0, bd=0, height=74 if kind == "logo" else 110)
+        self.kind, self.colors = kind, THEMES["light"]
+        base = tkfont.nametofont("TkDefaultFont")
+        self._f_name, self._f_sub = base.copy(), base.copy()
+        self._f_name.configure(weight="bold", size=base.cget("size") + 3)
+        self._f_sub.configure(size=max(7, base.cget("size") - 1))
+        self.bind("<Configure>", lambda e: self._draw())
+        _register(self)
 
     def apply(self, t):
         self.colors = t
@@ -2558,45 +3584,57 @@ class RButton(tk.Canvas):
 
     def _draw(self):
         c = self.colors
+        self.configure(bg=c["side"])
         self.delete("all")
-        w = self.winfo_width() if self.winfo_width() > 1 else int(self.cget("width"))
-        h = self.winfo_height() if self.winfo_height() > 1 else int(self.cget("height"))
-        self.configure(bg=c["panel"] if self.on == "panel" else c["bg"])
-        if self._disabled:
-            fill, fg, edge = c["btn_off"], c["muted"], c["border"]
-        elif self.kind in ("primary", "tabsel"):
-            fill = c["accent_hover"] if (self._hover or self._down) else c["accent"]
-            fg, edge = c["accent_fg"], fill
-        elif self.kind == "flat":
-            fill = c["btn_hover"] if (self._hover or self._down) else (c["panel"] if self.on == "panel" else c["bg"])
-            fg, edge = c["fg"], fill
+        w, h = max(self.winfo_width(), 60), max(self.winfo_height(), 40)
+        if self.kind == "logo":
+            self.create_oval(14, 14, 54, 54, fill=c["accent"] if c["accent"] != c["side"] else c["live"], outline=c["side_fg"], width=2)
+            self.create_oval(22, 18, 44, 32, fill=_hex(_blend(_rgb(c["accent"]), _rgb("#ffffff"), 0.55)), outline="")   # gloss
+            self.create_oval(36, 40, 48, 50, fill=c["live"], outline="")                                            # emerald drop
+            self.create_text(64, 26, anchor="w", text=APP_NAME, fill=c["side_fg"], font=self._f_name)
+            self.create_text(64, 46, anchor="w", text="network monitor", fill=c["side_muted"], font=self._f_sub)
         else:
-            fill = c["btn_hover"] if (self._hover or self._down) else c["btn"]
-            fg, edge = c["fg"], c["border"]
-        if self._focus and not self._disabled:
-            edge = c["accent"]
-        round_rect(self, 1, 1, w - 2, h - 2, min(10, h // 2), fill=fill, outline=edge, width=2 if self._focus else 1)
-        font = self._bold if self.kind in ("primary", "tabsel") else self._font
-        self.create_text(w / 2, h / 2, text=self.text, fill=fg, font=font)
+            for fx, fy, r in self.BUBBLES:
+                x, y = fx * w, fy * h
+                self.create_oval(x - r, y - r, x + r, y + r, outline=c["side_muted"], width=1)
+                self.create_oval(x - r * 0.55, y - r * 0.6, x - r * 0.1, y - r * 0.2, outline=c["side_fg"], width=1)
+
+
+def _hex(rgb):
+    return "#%02x%02x%02x" % tuple(rgb)
 
 
 class TabView(ttk.Frame):
-    """Pill-style tab bar. Same small API the app uses from ttk.Notebook: add, select, index, <<NotebookTabChanged>>."""
+    """Tab selector. Same small API the app uses from ttk.Notebook: add, select, index, <<NotebookTabChanged>>.
 
-    def __init__(self, parent):
+    By default a pill bar above the pages. With side=<parent>, the buttons go into a vertical navigation rail built
+    inside that parent (the sidebar) and only the pages live in this frame."""
+
+    def __init__(self, parent, side=None):
         super().__init__(parent)
-        self.bar = ttk.Frame(self)
-        self.bar.pack(fill="x", pady=(0, 10))
+        self.side = side is not None
+        if self.side:
+            self.bar = ttk.Frame(side, style="Side.TFrame")
+            self._kinds, self._on = ("nav", "navsel"), "side"
+        else:
+            self.bar = ttk.Frame(self)
+            self.bar.pack(fill="x", pady=(0, 10))
+            self._kinds, self._on = ("tab", "tabsel"), "bg"
         self.stage = ttk.Frame(self)
         self.stage.pack(fill="both", expand=True)
         self.frames, self.buttons, self.current = [], [], None
 
     def add(self, frame, text):
-        btn = RButton(self.bar, text, command=lambda f=frame: self.select(f), kind="tab", on="bg")
-        btn.pack(side="left", padx=(0, 8))
+        btn = RButton(self.bar, text, command=lambda f=frame: self.select(f), kind=self._kinds[0], on=self._on,
+                      anchor="w" if self.side else "center")
+        if self.side:
+            btn.pack(fill="x", pady=2)
+            btn.bind("<Down>", lambda e: self._step(1))
+            btn.bind("<Up>", lambda e: self._step(-1))
+        else:
+            btn.pack(side="left", padx=(0, 8))
         btn.bind("<Right>", lambda e: self._step(1))
         btn.bind("<Left>", lambda e: self._step(-1))
-        frame.place(in_=self.stage, x=0, y=0, relwidth=1, relheight=1)
         self.frames.append(frame)
         self.buttons.append(btn)
         if self.current is None:
@@ -2610,9 +3648,12 @@ class TabView(ttk.Frame):
         if frame is self.current:
             return None
         self.current = frame
-        self.tk.call("raise", frame._w)
         for f, b in zip(self.frames, self.buttons):
-            b.set_kind("tabsel" if f is frame else "tab")
+            b.set_kind(self._kinds[1] if f is frame else self._kinds[0])
+            if f is frame:
+                f.place(in_=self.stage, x=0, y=0, relwidth=1, relheight=1)
+            else:
+                f.place_forget()  # hidden tabs take no part in layout, so resizing only lays out what you can see
         self.event_generate("<<NotebookTabChanged>>")
         return None
 
@@ -2642,279 +3683,882 @@ def _tag_for(proto: str) -> str:
     return "other"
 
 
+def _make_tree(parent, cols, row, height=None):
+    tree = ttk.Treeview(parent, columns=[c[0] for c in cols], show="headings", selectmode="browse",
+                        **({"height": height} if height else {}))
+    for key, title, width, anchor in cols:
+        tree.heading(key, text=title)
+        tree.column(key, width=width, anchor=anchor, stretch=False)
+    vs = ttk.Scrollbar(parent, orient="vertical", command=tree.yview)
+    hs = ttk.Scrollbar(parent, orient="horizontal", command=tree.xview)
+    tree.configure(yscrollcommand=vs.set, xscrollcommand=hs.set)
+    tree.grid(row=row, column=0, sticky="nsew")
+    vs.grid(row=row, column=1, sticky="ns")
+    hs.grid(row=row + 1, column=0, sticky="ew")
+    parent.rowconfigure(row, weight=1)
+    parent.columnconfigure(0, weight=1)
+    return tree
+
+
+def _sync_rows(tree, rows):
+    """rows: [(iid, values, tag)] in display order; updates in place so selection and scroll position survive."""
+    existing = set(tree.get_children())
+    want = []
+    for iid, vals, tag in rows:
+        want.append(iid)
+        tags = (tag,) if tag else ()
+        if iid in existing:
+            tree.item(iid, values=vals, tags=tags)
+        else:
+            tree.insert("", "end", iid=iid, values=vals, tags=tags)
+    for iid in existing.difference(want):
+        tree.delete(iid)
+    if list(tree.get_children()) != want:
+        for idx, iid in enumerate(want):
+            tree.move(iid, "", idx)
+
+
+SEV_LABEL = {"High": "Malicious", "Low": "Suspicious", "Review": "Needs review", "None": "Clean", "Unknown": "Unknown"}
+SEV_MEANING = {
+    "High": "Strong evidence: at least one source reports a high number of detections or a high risk score. Treat as malicious until proven otherwise.",
+    "Low": "Some evidence: a source reports a few detections or a moderate score. Likely worth a closer look; false positives happen.",
+    "Review": "Weak evidence: a source marks it suspicious without confirmed detections. Check the source page before drawing conclusions.",
+    "None": "Clean: every source that answered reported no detections. This is not a guarantee; new threats may not be known yet.",
+    "Unknown": "No verdict: no source returned a usable answer (never seen by the source, lookup failed, or not yet checked).",
+}
+KIND_LABEL = {"ip": "IP", "domain": "Domain", "file": "File hash"}
+
+
+def _luminance(hex_color: str) -> float:
+    def ch(v):
+        v /= 255.0
+        return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+    r, g, b = _rgb(hex_color)
+    return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
+
+
+def on_color(bg: str) -> str:
+    """Whichever of white or near-black text has the better contrast on `bg` (used for badges and pills)."""
+    lum = _luminance(bg)
+    dark = "#04222d"
+    return "#ffffff" if (1.05 / (lum + 0.05)) >= ((lum + 0.05) / (_luminance(dark) + 0.05)) else dark
+
+
+class ScrollPage(ttk.Frame):
+    """One page that scrolls as a whole: put sections in .body. The mouse wheel scrolls it unless the pointer is over a
+    widget that scrolls itself (table, text box)."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.cv = tk.Canvas(self, highlightthickness=0, bd=0)
+        self.vs = ttk.Scrollbar(self, orient="vertical", command=self.cv.yview)
+        self.cv.configure(yscrollcommand=self.vs.set)
+        self.vs.pack(side="right", fill="y")
+        self.cv.pack(side="left", fill="both", expand=True)
+        self.body = ttk.Frame(self.cv)
+        self._win = self.cv.create_window(0, 0, window=self.body, anchor="nw")
+        self.body.bind("<Configure>", lambda e: self.cv.configure(scrollregion=self.cv.bbox("all")))
+        self.cv.bind("<Configure>", lambda e: self.cv.itemconfigure(self._win, width=e.width))
+        for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.bind_all(ev, self._wheel, add="+")
+
+    def _wheel(self, e):
+        try:
+            if not self.winfo_viewable():
+                return
+            w = self.winfo_containing(e.x_root, e.y_root)
+        except (tk.TclError, KeyError):
+            return
+        node = w
+        while node is not None and node is not self:
+            if isinstance(node, (ttk.Treeview, tk.Text, tk.Listbox, ttk.Combobox, ttk.Spinbox)):
+                return
+            node = getattr(node, "master", None)
+        if node is not self:
+            return
+        if getattr(e, "num", 0) == 4:
+            step = -1
+        elif getattr(e, "num", 0) == 5:
+            step = 1
+        else:
+            step = -1 if e.delta > 0 else 1
+        self.cv.yview_scroll(step * 2, "units")
+
+    def scroll_to(self, widget):
+        """Bring a section (a direct child of .body) to the top of the page."""
+        try:
+            self.update_idletasks()
+            total = max(1, self.body.winfo_height())
+            self.cv.yview_moveto(min(1.0, max(0.0, widget.winfo_y() / total)))
+        except tk.TclError:
+            pass
+
+    def apply(self, t):
+        self.cv.configure(bg=t["bg"])
+
+
 class ThreatIntelView:
-    """Threat Intel tab: system status and the optional VirusTotal threat-intelligence controls."""
-    COLS = (("time", "Checked", 160, "w"), ("kind", "Type", 72, "w"), ("q", "Indicator", 250, "w"),
-            ("sev", "Severity", 88, "w"), ("verdict", "VirusTotal result", 250, "w"), ("owner", "Owner / name", 150, "w"),
-            ("ctx", "Seen as", 170, "w"))
+    """Threat Intelligence: ONE dashboard page. Lookup controls and status, headline numbers, charts, a check box, every
+    finding with a per-source breakdown, the software and services involved, and the provider settings, top to bottom."""
+    CHART_H = 215
+    FIND_COLS = (("time", "Checked", 140, "w"), ("kind", "Type", 70, "w"), ("q", "Indicator", 230, "w"),
+                 ("sev", "Severity", 80, "w"), ("by", "Sources (verdict per provider)", 330, "w"), ("ctx", "Seen as (software / service)", 200, "w"))
+    SRC_COLS = (("prov", "Provider", 120, "w"), ("res", "Result", 250, "w"), ("sev", "Severity", 76, "w"),
+                ("eng", "Engines / score", 210, "w"), ("own", "Owner / country", 170, "w"),
+                ("chk", "Last checked", 140, "w"), ("host", "Asked", 170, "w"))
+    ALERT_COLS = (("time", "Checked", 140, "w"), ("sev", "Severity", 76, "w"), ("q", "Indicator", 200, "w"),
+                  ("by", "Flagged by", 190, "w"), ("ctx", "Seen as", 160, "w"))
+    SW_COLS = (("sw", "Software / service", 170, "w"), ("flag", "Flagged", 70, "e"), ("chk", "Checked", 70, "e"),
+               ("worst", "Worst", 80, "w"), ("what", "Flagged indicators", 260, "w"))
+    PROV_COLS = (("name", "Provider", 190, "w"), ("types", "Types", 120, "w"), ("on", "Enabled", 70, "w"),
+                 ("key", "API key", 90, "w"), ("status", "Status", 170, "w"), ("used", "Used today", 100, "e"),
+                 ("host", "Sends data to", 200, "w"))
     DISCLOSURE = (
-        "Off by default. When enabled, InetGateway sends only: public IP addresses seen in your traffic, domain names from DNS "
-        "answers on this PC, and SHA-256 hashes of program files (never the files themselves). It never sends packet contents, "
-        "your own private addresses, or anything else. Lookups use your own VirusTotal API key over HTTPS and count against "
-        "your VirusTotal quota (free keys are typically 4 requests/minute and 500/day, for non-commercial use: check VirusTotal's "
-        "current terms). InetGateway only reports. It never blocks, kills, or quarantines anything.")
+        "Optional and under your control. Off by default. When on, InetGateway sends only what the sources you enable need: public IP addresses seen in your traffic, "
+        "public domain names from DNS answers, and SHA-256 hashes of program files (never the files). It never sends packet contents, "
+        "your private addresses, file paths or process names. The Providers table shows exactly which host receives data. "
+        "Detections are evidence, not proof. InetGateway only reports; it never blocks, kills or quarantines anything.")
+    KIND_FILTER = ("All types", "IP", "Domain", "File hash")
 
     def __init__(self, parent, app):
         self.app, self.frame = app, parent
-        self.results = {}   # iid -> result dict
-        cfg = app.vt_settings()
+        self.results = {}
+        self._grp, self._sum, self._dirty = [], None, True
+        self.colors, self.pal = THEMES["light"], PALETTES["light"]
+        self.font = tkfont.nametofont("TkDefaultFont").copy()
+        self.font.configure(size=9)
+        self._sel_pid = None
+        self._job = None
+        self._detail_sig = None
+        self.page = ScrollPage(parent)
+        self.page.pack(fill="both", expand=True)
+        pg = self.page.body
+        self.sections = {}
+        for key in ("status", "overview", "findings", "software", "providers"):
+            f = ttk.Frame(pg)
+            f.pack(fill="x", pady=(0, 10))
+            self.sections[key] = f
+        self._build_status(self.sections["status"])
+        self._build_overview(self.sections["overview"])
+        self._build_findings(self.sections["findings"])
+        self._build_software(self.sections["software"])
+        self._build_providers(self.sections["providers"])
 
-        top = ttk.Frame(parent)
-        top.pack(fill="x", pady=(0, 10))
-        top.columnconfigure(0, weight=3)
-        top.columnconfigure(1, weight=1)
-        ti = Card(top, pad=12)
-        ti.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
-        b = ti.body
-        ttk.Label(b, text="Threat intelligence: VirusTotal (optional)", style="Title.TLabel").grid(row=0, column=0, columnspan=6, sticky="w")
-        self.disclosure = ttk.Label(b, text=self.DISCLOSURE, style="Muted.TLabel", justify="left", wraplength=640)
-        self.disclosure.grid(row=1, column=0, columnspan=6, sticky="w", pady=(4, 8))
-        ttk.Label(b, text="API key:", style="Card.TLabel").grid(row=2, column=0, sticky="w")
-        self.key_var = tk.StringVar()
-        self.key_entry = ttk.Entry(b, textvariable=self.key_var, show="*", width=34)
-        self.key_entry.grid(row=2, column=1, columnspan=2, sticky="ew", padx=6)
-        RButton(b, "Save key", command=self._save_key, kind="primary").grid(row=2, column=3, padx=4)
-        RButton(b, "Remove key", command=self._remove_key).grid(row=2, column=4, padx=4)
-        self.key_status = ttk.Label(b, text="", style="Muted.TLabel")
-        self.key_status.grid(row=3, column=0, columnspan=6, sticky="w", pady=(2, 8))
-        self.v_enabled = tk.BooleanVar(value=cfg["vt_enabled"])
-        ttk.Checkbutton(b, text="Enable VirusTotal lookups", variable=self.v_enabled, style="Card.TCheckbutton",
-                        command=self._apply).grid(row=4, column=0, columnspan=3, sticky="w")
-        ttk.Label(b, text="Requests/min:", style="Card.TLabel").grid(row=4, column=3, sticky="e")
-        self.v_rpm = tk.IntVar(value=cfg["vt_rpm"])
-        sp1 = ttk.Spinbox(b, from_=1, to=60, textvariable=self.v_rpm, width=5, command=self._apply)
-        sp1.grid(row=4, column=4, sticky="w", padx=4)
-        ttk.Label(b, text="Daily limit:", style="Card.TLabel").grid(row=5, column=3, sticky="e")
-        self.v_daily = tk.IntVar(value=cfg["vt_daily"])
-        sp2 = ttk.Spinbox(b, from_=1, to=100000, textvariable=self.v_daily, width=7, command=self._apply)
-        sp2.grid(row=5, column=4, sticky="w", padx=4)
-        for sp in (sp1, sp2):
-            sp.bind("<FocusOut>", lambda e: self._apply())
-            sp.bind("<Return>", lambda e: self._apply())
-        self.v_ip = tk.BooleanVar(value=cfg["vt_auto_ip"])
-        self.v_dom = tk.BooleanVar(value=cfg["vt_auto_domain"])
-        self.v_hash = tk.BooleanVar(value=cfg["vt_auto_hash"])
-        for r, (text, var) in enumerate((("Auto-check new public remote IPs", self.v_ip),
-                                         ("Auto-check domains learned from DNS answers", self.v_dom),
-                                         ("Auto-check program files (SHA-256) of software that uses the network", self.v_hash))):
-            ttk.Checkbutton(b, text=text, variable=var, style="Card.TCheckbutton", command=self._apply).grid(
-                row=5 + r, column=0, columnspan=3, sticky="w")
-        self.state_lbl = ttk.Label(b, text="", style="Muted.TLabel")
-        self.state_lbl.grid(row=8, column=0, columnspan=6, sticky="w", pady=(8, 0))
-        b.columnconfigure(2, weight=1)
+    # ------------------------------------------------------------------ build
+    def _heading(self, parent, text, note=""):
+        row = ttk.Frame(parent)
+        row.pack(fill="x", pady=(0, 6))
+        ttk.Label(row, text=text, style="Section.TLabel").pack(side="left")
+        if note:
+            ttk.Label(row, text="   " + note, style="Note.TLabel").pack(side="left")
+        return row
 
-        sysc = Card(top, pad=12)
-        sysc.grid(row=0, column=1, sticky="nsew")
-        sb = sysc.body
-        ttk.Label(sb, text="System", style="Title.TLabel").pack(anchor="w")
-        self.priv_lbl = ttk.Label(sb, text="", style="Card.TLabel", justify="left")
-        self.priv_lbl.pack(anchor="w", pady=(6, 4))
-        if os.name == "nt":
-            RButton(sb, "Restart as administrator", command=app.restart_admin).pack(anchor="w", pady=4)
-        elif sys.platform.startswith("linux"):
-            ttk.Label(sb, text="Live capture needs root or CAP_NET_RAW.\nStart with: sudo -E inetgateway", style="Muted.TLabel",
-                      justify="left").pack(anchor="w", pady=4)
-        self.path_lbl = ttk.Label(sb, text="Settings folder:\n" + config_dir(), style="Muted.TLabel", justify="left", wraplength=240)
-        self.path_lbl.pack(anchor="w", pady=(8, 0))
-        ttk.Label(sb, text="%s %s" % (APP_NAME, __version__), style="Muted.TLabel").pack(anchor="w", pady=(8, 0))
+    def _build_status(self, sec):
+        """Lookup controls first: lookups are optional, and this is where the user switches them on or off."""
+        top = Card(sec, pad=12)
+        top.pack(fill="x")
+        b = top.body
+        head = ttk.Frame(b, style="Card.TFrame")
+        head.grid(row=0, column=0, columnspan=4, sticky="ew")
+        ttk.Label(head, text="Threat Intelligence", style="Title.TLabel").pack(side="left")
+        self.state_lbl = tk.Label(head, text=" Lookups OFF ", padx=8, pady=1, bd=0)
+        self.state_lbl.pack(side="left", padx=10)
+        jump = ttk.Frame(head, style="Card.TFrame")
+        jump.pack(side="right")
+        for label, key in (("Overview", "overview"), ("Findings", "findings"), ("Software", "software"), ("Providers", "providers")):
+            RButton(jump, label, command=lambda k=key: self.page.scroll_to(self.sections[k]), kind="flat").pack(side="left", padx=2)
+        self.disclosure = ttk.Label(b, text=self.DISCLOSURE, style="Muted.TLabel", justify="left", wraplength=900)
+        self.disclosure.grid(row=1, column=0, columnspan=4, sticky="w", pady=(6, 8))
+        s = self.app.ti_settings()
+        self.v_master = tk.BooleanVar(value=s["enabled"])
+        self.v_ip = tk.BooleanVar(value=s["auto_ip"])
+        self.v_dom = tk.BooleanVar(value=s["auto_domain"])
+        self.v_hash = tk.BooleanVar(value=s["auto_hash"])
+        ttk.Checkbutton(b, text="Turn on threat-intel lookups (master switch; also enable at least one provider below)",
+                        variable=self.v_master, style="Card.TCheckbutton", command=self._apply_global).grid(row=2, column=0, columnspan=4, sticky="w")
+        for col, (text, var) in enumerate((("Auto-check new public remote IPs", self.v_ip),
+                                           ("Auto-check domains from DNS answers", self.v_dom),
+                                           ("Auto-check program files (SHA-256)", self.v_hash))):
+            ttk.Checkbutton(b, text=text, variable=var, style="Card.TCheckbutton", command=self._apply_global).grid(
+                row=3, column=col, sticky="w", padx=(0, 16), pady=(4, 0))
+        self.global_lbl = ttk.Label(b, text="", style="Muted.TLabel")
+        self.global_lbl.grid(row=4, column=0, columnspan=4, sticky="w", pady=(6, 0))
 
-        chk = Card(parent, pad=10)
-        chk.pack(fill="x", pady=(0, 10))
+    def _build_overview(self, ov):
+        self._heading(ov, "Overview", "worst verdict across all enabled sources wins")
+        kp = ttk.Frame(ov)
+        kp.pack(fill="x", pady=(0, 10))
+        self.kpi = {}
+        for col, (key, caption) in enumerate((("total", "Indicators checked"), ("High", "Malicious (High)"),
+                                              ("lowrev", "Suspicious / review"), ("None", "Clean"),
+                                              ("Unknown", "Unknown (no verdict)"), ("sw", "Software flagged"))):
+            kp.columnconfigure(col, weight=1, uniform="kpi")
+            c = Card(kp, pad=10)
+            c.grid(row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 10, 0))
+            big = ttk.Label(c.body, text="0", style="Big.TLabel")
+            big.pack(anchor="w")
+            ttk.Label(c.body, text=caption, style="Muted.TLabel").pack(anchor="w")
+            self.kpi[key] = big
+        ch = ttk.Frame(ov)
+        ch.pack(fill="x")
+        for col, wt in ((0, 4), (1, 5), (2, 5)):
+            ch.columnconfigure(col, weight=wt, uniform="tic")
+        self.cv_sev = self._chart_card(ch, 0, (0, 10))
+        self.cv_time = self._chart_card(ch, 1, (0, 10))
+        self.cv_top = self._chart_card(ch, 2, (0, 0))
+        for cv in (self.cv_sev, self.cv_time, self.cv_top):
+            cv.bind("<Configure>", self._queue_redraw)
+
+    def _chart_card(self, parent, col, padx):
+        c = Card(parent, pad=6)
+        c.grid(row=0, column=col, sticky="nsew", padx=padx)
+        cv = tk.Canvas(c.body, height=self.CHART_H, highlightthickness=0)
+        cv.pack(fill="both", expand=True)
+        return cv
+
+    def _build_findings(self, fi):
+        self._heading(fi, "Findings", "every indicator checked, with the verdict of each source")
+        chk = Card(fi, pad=10)
+        chk.pack(fill="x", pady=(0, 6))
         cb = chk.body
         ttk.Label(cb, text="Check an IP, domain or file hash:", style="Card.TLabel").pack(side="left")
         self.q_var = tk.StringVar()
-        qe = ttk.Entry(cb, textvariable=self.q_var, width=48)
+        qe = ttk.Entry(cb, textvariable=self.q_var, width=40)
         qe.pack(side="left", padx=8)
         qe.bind("<Return>", lambda e: self._check())
         RButton(cb, "Check", command=self._check, kind="primary").pack(side="left", padx=4)
-        RButton(cb, "Open in VirusTotal", command=self._open_vt).pack(side="left", padx=4)
         RButton(cb, "Clear results", command=self._clear).pack(side="left", padx=4)
-        self.only_hits = tk.BooleanVar(value=False)
-        ttk.Checkbutton(cb, text="Detections only", variable=self.only_hits, style="Card.TCheckbutton",
-                        command=self._render).pack(side="left", padx=10)
-
-        rc = Card(parent, pad=10)
-        rc.pack(fill="both", expand=True)
+        self.flash_lbl = ttk.Label(fi, text="", style="Note.TLabel")
+        self.flash_lbl.pack(fill="x", pady=(0, 6))
+        rc = Card(fi, pad=10)
+        rc.pack(fill="x", pady=(0, 10))
         rb = rc.body
-        ttk.Label(rb, text="Results (kept locally; expire after 24 h for IPs and domains, 7 days for files)",
-                  style="Card.TLabel").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
-        self.tree = ttk.Treeview(rb, columns=[c[0] for c in self.COLS], show="headings", selectmode="browse", height=6)
-        for key, title, width, anchor in self.COLS:
-            self.tree.heading(key, text=title)
-            self.tree.column(key, width=width, anchor=anchor, stretch=(key == "verdict"))
-        vs = ttk.Scrollbar(rb, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=vs.set)
-        self.tree.grid(row=1, column=0, sticky="nsew")
-        vs.grid(row=1, column=1, sticky="ns")
-        self.detail = tk.Text(rb, height=5, wrap="word", state="disabled", borderwidth=0, highlightthickness=0,
-                              font=tkfont.nametofont("TkDefaultFont"))
-        self.detail.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
-        rb.rowconfigure(1, weight=1)
-        rb.columnconfigure(0, weight=1)
-        self.tree.bind("<<TreeviewSelect>>", self._on_select)
-        parent.bind("<Configure>", lambda e: self.disclosure.configure(wraplength=max(300, int(e.width * 0.70) - 60)))
-        self.refresh_status()
+        bar = ttk.Frame(rb, style="Card.TFrame")
+        bar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        ttk.Label(bar, text="Findings (kept locally; answers expire after the provider's cache time)", style="Card.TLabel").pack(side="left")
+        self.only_hits = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bar, text="Detections only", variable=self.only_hits, style="Card.TCheckbutton",
+                        command=self._render_findings).pack(side="right", padx=(10, 0))
+        self.kind_var = tk.StringVar(value=self.KIND_FILTER[0])
+        kb = ttk.Combobox(bar, textvariable=self.kind_var, values=self.KIND_FILTER, state="readonly", width=10)
+        kb.pack(side="right", padx=(10, 0))
+        kb.bind("<<ComboboxSelected>>", lambda e: self._render_findings())
+        self.search_var = tk.StringVar()
+        se = ttk.Entry(bar, textvariable=self.search_var, width=22)
+        se.pack(side="right")
+        se.bind("<KeyRelease>", lambda e: self._render_findings())
+        ttk.Label(bar, text="Search:", style="Card.TLabel").pack(side="right", padx=(0, 6))
+        self.tree_find = _make_tree(rb, self.FIND_COLS, 1, height=8)
+        self.tree_find.bind("<<TreeviewSelect>>", self._on_find_select)
 
-    # ---- theme
-    def apply_theme(self, t):
-        for tag, colour in (("High", t["sevhigh"]), ("Low", t["sevlow"]), ("Review", t["sevrev"])):
-            self.tree.tag_configure(tag, background=colour, foreground=t["fg"])
+        dc = Card(fi, pad=12)
+        dc.pack(fill="x")
+        d = dc.body
+        d.columnconfigure(0, weight=1)
+        head = ttk.Frame(d, style="Card.TFrame")
+        head.grid(row=0, column=0, sticky="ew")
+        self.sel_title = ttk.Label(head, text="Select a finding above to see the full picture", style="Title.TLabel")
+        self.sel_title.pack(side="left")
+        self.sel_badge = tk.Label(head, text="", padx=8, pady=1, bd=0)
+        self.sel_badge.pack(side="left", padx=10)
+        RButton(head, "Copy report", command=self._copy_report).pack(side="right", padx=(6, 0))
+        RButton(head, "Open source page", command=self._open_ref).pack(side="right")
+        ttk.Label(d, text="What each source said", style="Muted.TLabel").grid(row=1, column=0, sticky="w", pady=(8, 2))
+        holder = ttk.Frame(d, style="Card.TFrame")
+        holder.grid(row=2, column=0, sticky="ew")
+        self.tree_src = _make_tree(holder, self.SRC_COLS, 0, height=4)
+        ttk.Label(d, text="Report: verdict explained, which software or service contacted it, and the caution that applies",
+                  style="Muted.TLabel").grid(row=3, column=0, sticky="w", pady=(10, 2))
+        self.detail = tk.Text(d, height=13, wrap="word", state="disabled", borderwidth=0, highlightthickness=0,
+                              font=tkfont.nametofont("TkDefaultFont"), padx=4, pady=4)
+        self.detail.grid(row=4, column=0, sticky="ew")
+
+    def _build_software(self, sec):
+        self._heading(sec, "Software and services", "who talked to what, and which of it was flagged")
+        mid = ttk.Frame(sec)
+        mid.pack(fill="x")
+        mid.columnconfigure(0, weight=3, uniform="sw")
+        mid.columnconfigure(1, weight=2, uniform="sw")
+        rc = Card(mid, pad=10)
+        rc.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        ttk.Label(rc.body, text="Software / services involved in detections (select one for details)", style="Card.TLabel").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
+        self.tree_sw = _make_tree(rc.body, self.SW_COLS, 1, height=7)
+        self.tree_sw.bind("<<TreeviewSelect>>", self._on_sw_select)
+        self.sw_note = ttk.Label(rc.body, text="", style="Muted.TLabel", justify="left", wraplength=560)
+        self.sw_note.grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        lc = Card(mid, pad=10)
+        lc.grid(row=0, column=1, sticky="nsew")
+        ttk.Label(lc.body, text="Recent detections (newest first)", style="Card.TLabel").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
+        self.tree_alert = _make_tree(lc.body, self.ALERT_COLS, 1, height=7)
+        self.tree_alert.bind("<<TreeviewSelect>>", self._on_alert_select)
+
+    def _build_providers(self, pr):
+        self._heading(pr, "Providers and settings", "where data goes, API keys and rate limits")
+        mid = ttk.Frame(pr)
+        mid.pack(fill="x")
+        mid.columnconfigure(0, weight=3)
+        mid.columnconfigure(1, weight=2)
+        lc = Card(mid, pad=10)
+        lc.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        ttk.Label(lc.body, text="Providers (select one to configure it)", style="Card.TLabel").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
+        self.tree_prov = _make_tree(lc.body, self.PROV_COLS, 1, height=5)
+        self.tree_prov.bind("<<TreeviewSelect>>", self._on_prov_select)
+        rc = Card(mid, pad=12)
+        rc.grid(row=0, column=1, sticky="nsew")
+        f = rc.body
+        self.f_title = ttk.Label(f, text="Select a provider", style="Title.TLabel")
+        self.f_title.grid(row=0, column=0, columnspan=3, sticky="w")
+        self.f_desc = ttk.Label(f, text="", style="Muted.TLabel", justify="left", wraplength=360)
+        self.f_desc.grid(row=1, column=0, columnspan=3, sticky="w", pady=(2, 4))
+        self.f_sends = ttk.Label(f, text="", style="Card.TLabel", justify="left", wraplength=360)
+        self.f_sends.grid(row=2, column=0, columnspan=3, sticky="w", pady=(0, 6))
+        ttk.Label(f, text="API key:", style="Card.TLabel").grid(row=3, column=0, sticky="w")
+        self.key_var = tk.StringVar()
+        self.key_entry = ttk.Entry(f, textvariable=self.key_var, show="*", width=26)
+        self.key_entry.grid(row=3, column=1, sticky="ew", padx=6)
+        RButton(f, "Save key", command=self._save_key, kind="primary").grid(row=3, column=2, padx=(0, 4))
+        self.key_status = ttk.Label(f, text="", style="Muted.TLabel")
+        self.key_status.grid(row=4, column=0, columnspan=3, sticky="w", pady=(2, 6))
+        self.v_pen = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f, text="Use this provider", variable=self.v_pen, style="Card.TCheckbutton",
+                        command=self._apply_provider).grid(row=5, column=0, columnspan=2, sticky="w")
+        RButton(f, "Remove key", command=self._remove_key).grid(row=5, column=2, padx=(0, 4))
+        ttk.Label(f, text="Requests/min:", style="Card.TLabel").grid(row=6, column=0, sticky="w", pady=(6, 0))
+        self.v_prpm, self.v_pdaily = tk.IntVar(value=4), tk.IntVar(value=500)
+        sp1 = ttk.Spinbox(f, from_=1, to=60, textvariable=self.v_prpm, width=6, command=self._apply_provider)
+        sp1.grid(row=6, column=1, sticky="w", padx=6, pady=(6, 0))
+        ttk.Label(f, text="Daily limit:", style="Card.TLabel").grid(row=7, column=0, sticky="w", pady=(4, 0))
+        sp2 = ttk.Spinbox(f, from_=1, to=100000, textvariable=self.v_pdaily, width=8, command=self._apply_provider)
+        sp2.grid(row=7, column=1, sticky="w", padx=6, pady=(4, 0))
+        for sp in (sp1, sp2):
+            sp.bind("<FocusOut>", lambda e: self._apply_provider())
+            sp.bind("<Return>", lambda e: self._apply_provider())
+        bar = ttk.Frame(f, style="Card.TFrame")
+        bar.grid(row=8, column=0, columnspan=3, sticky="w", pady=(12, 0))
+        RButton(bar, "Add provider...", command=lambda: self._provider_dialog(PROVIDER_TEMPLATE, "Add a provider")).grid(row=0, column=0, padx=(0, 6))
+        self.btn_edit = RButton(bar, "Edit", command=self._edit_provider)
+        self.btn_edit.grid(row=0, column=1, padx=(0, 6))
+        self.btn_del = RButton(bar, "Remove", command=self._remove_provider)
+        self.btn_del.grid(row=0, column=2, padx=(0, 6))
+        RButton(bar, "Copy definition (JSON)", command=self._copy_definition).grid(row=1, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        f.columnconfigure(1, weight=1)
+        self.problems_lbl = ttk.Label(pr, text="", style="Note.TLabel")
+        self.problems_lbl.pack(fill="x", pady=(6, 0))
+        self.page.bind("<Configure>", self._on_page_cfg)
+
+    def _on_page_cfg(self, e):
+        w = max(300, e.width - 80)
+        self.disclosure.configure(wraplength=w)
+        self.sw_note.configure(wraplength=max(240, int(w * 0.55)))
+
+    # ------------------------------------------------------------------ theme
+    def apply_theme(self, t, name="light"):
+        self.colors, self.pal = dict(t), PALETTES[name]
+        for tag, colour in (("High", t["sevhigh"]), ("Low", t["sevlow"]), ("Review", t["sevrev"]), ("None", t["sevnone"])):
+            for tree in (self.tree_find, self.tree_alert, self.tree_src, self.tree_sw):
+                tree.tag_configure(tag, background=colour, foreground=t["fg"])
         self.detail.configure(bg=t["panel"], fg=t["fg"], insertbackground=t["fg"], selectbackground=t["sel"],
                               selectforeground=t["selfg"])
+        self.page.apply(t)
+        self._paint_state()
+        self._paint_badge(getattr(self, "_badge_sev", None))
+        self.redraw()
 
-    # ---- actions
-    def _msg(self, text, error=False):
-        (messagebox.showerror if error else messagebox.showinfo)(APP_NAME, text, parent=self.frame)
-
-    def _save_key(self):
-        try:
-            self.app.intel_save_key(self.key_var.get().strip())
-        except (ValueError, OSError) as e:
-            self._msg(str(e), True)
+    def _paint_badge(self, sev):
+        self._badge_sev = sev
+        sc = self.colors.get("sevcol", {})
+        if sev is None:
+            self.sel_badge.configure(text="", bg=self.colors["panel"])
             return
-        self.key_var.set("")  # never keep the key in the widget
-        self.refresh_status()
+        bg = sc.get(sev, "#6b8794")
+        self.sel_badge.configure(text=" %s (%s) " % (sev, SEV_LABEL[sev]), bg=bg, fg=on_color(bg))
 
-    def _remove_key(self):
-        self.app.intel_remove_key()
-        self.v_enabled.set(False)
-        self.refresh_status()
+    def _paint_state(self):
+        on = bool(self.app.ti_settings()["enabled"]) and self.app.ti_on() if hasattr(self.app, "intel") else False
+        c = self.colors
+        if on:
+            self.state_lbl.configure(text=" Lookups ON ", bg=c["live"], fg=on_color(c["live"]))
+        else:
+            self.state_lbl.configure(text=" Lookups OFF - nothing is sent ", bg=c["head"], fg=c["fg"])
 
-    def _apply(self):
+    # ------------------------------------------------------------------ data
+    def visible(self):
         try:
-            rpm, daily = int(self.v_rpm.get()), int(self.v_daily.get())
-        except (tk.TclError, ValueError):
-            self._msg("Enter whole numbers for the limits.", True)
-            return
-        try:
-            self.app.intel_apply(self.v_enabled.get(), rpm, daily, self.v_ip.get(), self.v_dom.get(), self.v_hash.get())
-        except ValueError as e:
-            self._msg(str(e), True)
-            self.v_enabled.set(False)
-        self.refresh_status()
+            return self.app.nb.select() == str(self.frame)
+        except Exception:
+            return False
 
-    def _check(self):
-        try:
-            outcome = self.app.intel_check(self.q_var.get())
-        except ValueError as e:
-            self._msg(str(e), True)
-            return
-        self.state_lbl.configure(text=outcome)
+    def overview_visible(self):
+        return self.visible()
 
-    def _clear(self):
-        self.app.intel_clear()
-        self.results.clear()
-        self._render()
+    def _queue_redraw(self, _e=None):
+        if self._job is None:
+            self._job = self.frame.after(60, self._run_redraw)
 
-    def _selected(self):
-        sel = self.tree.selection()
-        return self.results.get(sel[0]) if sel else None
+    def _run_redraw(self):
+        self._job = None
+        self.redraw()
 
-    def _open_vt(self):
-        import webbrowser
-        r = self._selected()
-        if r is None:
+    def cancel_jobs(self):
+        if self._job is not None:
             try:
-                kind, value = classify_indicator(self.q_var.get(), self.app.demo)
-            except ValueError as e:
-                self._msg("Select a result or type an indicator first.\n\n%s" % e, True)
-                return
-        else:
-            kind, value = r["kind"], r["q"]
-        if not self.app.demo:
-            webbrowser.open(gui_link(kind, value))  # opens your browser; this app sends nothing itself
-        else:
-            self._msg("Demo mode: would open " + gui_link(kind, value))
+                self.frame.after_cancel(self._job)
+            except tk.TclError:
+                pass
+            self._job = None
 
-    # ---- results
-    @staticmethod
-    def _iid(res):
-        return "r:%s:%s" % (res["kind"], res["q"])
+    def _groups(self):
+        if self._dirty:
+            self._grp = aggregate_findings(self.results.values())
+            self._sum = intel_summary(self._grp, time.time())
+            self._dirty = False
+        return self._grp
+
+    def flagged_count(self) -> int:
+        self._groups()
+        return self._sum["flagged_total"]
+
+    def _pname(self, pid):
+        p = self.app.providers.get(pid)
+        return p.name if p else pid
+
+    def flash(self, text):
+        self.flash_lbl.configure(text=text)
 
     def add_result(self, res):
-        if res.get("status") in ("ratelimited",):
+        if res.get("status") not in ("ok", "notfound"):
+            self.flash("%s: %s%s" % (self._pname(res.get("provider", "?")), verdict_text(res),
+                                     (" (" + res["note"] + ")") if res.get("note") else ""))
             return
-        iid = self._iid(res)
-        old = self.results.get(iid)
-        res = dict(res)
-        if old and not res.get("ctx"):
-            res["ctx"] = old.get("ctx", "")
-        self.results[iid] = res
-        while len(self.results) > 1000:
+        self.results[(res["provider"], res["kind"], res["q"])] = dict(res)
+        while len(self.results) > 2000:
             del self.results[next(iter(self.results))]
-        self._render()
+        self._dirty = True
 
-    def _row(self, res):
-        ok = res.get("status") == "ok"
-        return (fmt_time(res["t"]), {"ip": "IP", "domain": "Domain", "file": "File"}.get(res["kind"], res["kind"]),
-                res["q"], severity(res) if ok else "n/a", verdict_text(res) + (" (" + res["note"] + ")" if res.get("note") and not ok else ""),
-                (res.get("owner") or "") + ((" / " + res["country"]) if res.get("country") else ""), res.get("ctx", ""))
+    def reset_results(self, results):
+        self.results = {(r["provider"], r["kind"], r["q"]): dict(r) for r in results}
+        self._dirty = True
+        self.refresh(force=True)
 
-    def _render(self):
-        want = []
-        for iid, res in sorted(self.results.items(), key=lambda kv: kv[1]["t"], reverse=True):
-            sev = severity(res)
-            if self.only_hits.get() and sev not in ("High", "Low", "Review"):
+    def clear_view(self):
+        self.results.clear()
+        self._dirty = True
+        self._detail_sig = None
+        self.refresh(force=True)
+
+    # ------------------------------------------------------------------ refresh
+    def refresh(self, force=False):
+        if not force and not self.visible():
+            return
+        self._dirty = True
+        self._groups()
+        self._refresh_overview()
+        self._render_findings()
+        self._refresh_software()
+        self.refresh_providers()
+        self._paint_state()
+
+    def _refresh_overview(self):
+        s = self._sum
+        c = s["counts"]
+        self.kpi["total"].configure(text=str(s["total"]))
+        self.kpi["High"].configure(text=str(c["High"]))
+        self.kpi["lowrev"].configure(text=str(c["Low"] + c["Review"]))
+        self.kpi["None"].configure(text=str(c["None"]))
+        self.kpi["Unknown"].configure(text=str(c["Unknown"]))
+        self.kpi["sw"].configure(text=str(sum(1 for v in s["software"].values() if v["flagged"])))
+        self.redraw()
+
+    def _refresh_software(self):
+        s = self._sum
+        rows = []
+        for g in [g for g in self._grp if g["sev"] in FLAGGED][:200]:
+            rows.append(("a:%s:%s" % (g["kind"], g["q"]), (fmt_time(g["t"]), g["sev"], g["q"],
+                         ", ".join(self._pname(x) for x in g["flagged_by"]), ", ".join(sorted(g["ctx"] - set(PSEUDO_CTX)))), g["sev"]))
+        _sync_rows(self.tree_alert, rows)
+        sw = sorted(s["software"].items(), key=lambda kv: (SEV_RANK[kv[1]["worst"]], kv[1]["flagged"]), reverse=True)
+        _sync_rows(self.tree_sw, [("s:" + name, (name, v["flagged"], v["checked"], v["worst"],
+                                                 ", ".join(q for q, _ in v["flagged_items"][:4]) + (" ..." if len(v["flagged_items"]) > 4 else "")),
+                                   v["worst"] if v["worst"] in FLAGGED else "") for name, v in sw[:200]])
+        if not self.tree_sw.selection():
+            self.sw_note.configure(text="Software and services come from the process that owned the connection when the indicator was first seen. "
+                                        "Domains come from DNS answers and show as a DNS answer, not as a program.")
+
+    def redraw(self, force=False):
+        s = self._sum
+        if s is None or not (force or self.visible()):
+            return
+        sc = self.colors.get("sevcol", {})
+        slices = [(k, s["counts"][k]) for k in SEVERITIES if s["counts"][k] > 0]
+        draw_pie(self.cv_sev, self.colors, self.pal, self.font, slices, "Indicators by severity (worst source wins)", color_map=sc)
+        draw_line_chart(self.cv_time, self.colors, self.font, s["checked_hourly"], s["flagged_hourly"],
+                        "Checks per hour (24 h)", unit="count", names=("Checked", "Flagged"), xleft="-24 h")
+        items = [(g["q"], SEV_RANK[g["sev"]] * 10 + len(g["flagged_by"]),
+                  "%s %d/%d" % (g["sev"], len(g["flagged_by"]), g["ok_count"]), sc.get(g["sev"], self.pal[0])) for g in s["top"]]
+        draw_bar_chart(self.cv_top, self.colors, self.pal, self.font, items, "Most serious indicators (severity, sources flagging/answering)")
+
+    def _render_findings(self):
+        rows = []
+        kind = {"IP": "ip", "Domain": "domain", "File hash": "file"}.get(self.kind_var.get())
+        needle = self.search_var.get().strip().lower()
+        for g in self._groups()[:1000]:
+            if self.only_hits.get() and g["sev"] not in FLAGGED:
                 continue
-            want.append((iid, self._row(res), sev if sev in ("High", "Low", "Review") else ""))
-        existing = set(self.tree.get_children())
-        for iid, vals, tag in want:
-            if iid in existing:
-                self.tree.item(iid, values=vals, tags=(tag,) if tag else ())
-            else:
-                self.tree.insert("", "end", iid=iid, values=vals, tags=(tag,) if tag else ())
-        for iid in existing.difference(i for i, _, _ in want):
-            self.tree.delete(iid)
-        order = [i for i, _, _ in want]
-        if list(self.tree.get_children()) != order:
-            for idx, iid in enumerate(order):
-                self.tree.move(iid, "", idx)
+            if kind and g["kind"] != kind:
+                continue
+            ctx = ", ".join(sorted(g["ctx"] - {""}))
+            if needle and needle not in g["q"].lower() and needle not in ctx.lower():
+                continue
+            by = "; ".join("%s: %s" % (self._pname(pid), r["sev"] if r["status"] == "ok" else "no data")
+                           for pid, r in sorted(g["results"].items()))
+            rows.append(("f:%s:%s" % (g["kind"], g["q"]), (fmt_time(g["t"]), KIND_LABEL[g["kind"]] if g["kind"] != "file" else "File",
+                                                           g["q"], g["sev"], by, ctx),
+                         g["sev"] if g["sev"] in FLAGGED or g["sev"] == "None" else ""))
+        _sync_rows(self.tree_find, rows)
+        g = self._selected_group()
+        if g is not None and self._sig(g) != self._detail_sig:
+            self._on_find_select()
 
-    def _on_select(self, _e=None):
-        r = self._selected()
+    @staticmethod
+    def _sig(g):
+        return (g["kind"], g["q"], g["t"], len(g["results"]), g["sev"], len(g["ctx"]))
+
+    def _selected_group(self):
+        sel = self.tree_find.selection()
+        if not sel:
+            return None
+        _, kind, q = sel[0].split(":", 2)
+        return next((g for g in self._groups() if g["kind"] == kind and g["q"] == q), None)
+
+    def _contacts(self, g):
+        """Software/services that talked to this indicator, from this PC's own flow table (no lookups)."""
+        st = self.app.stats
+        if g["kind"] == "ip":
+            ips = {g["q"]}
+        elif g["kind"] == "domain":
+            ips = {ip for ip, name in self.app.dns_map.items() if name == g["q"]}
+        else:
+            return []
+        out = []
+        for f in list(st.flows.values()):
+            if f.remote in ips:
+                out.append("- %s: %s%s  sent %s / received %s  first %s, last %s%s" % (
+                    f.app, f.proto, (":%s" % f.rport) if f.rport else "", fmt_bytes(f.fwd_bytes), fmt_bytes(f.rev_bytes),
+                    fmt_time(f.first), fmt_time(f.last), ("  (" + f.remote + ")") if g["kind"] == "domain" else ""))
+            if len(out) >= 12:
+                break
+        return out
+
+    def _src_rows(self, g):
+        rows = []
+        for pid, r in sorted(g["results"].items()):
+            if r["status"] == "ok":
+                if r.get("mal") or r.get("sus") or r.get("har") or r.get("und"):
+                    eng = "malicious %d, suspicious %d, harmless %d, undetected %d" % (r["mal"], r["sus"], r["har"], r["und"])
+                elif r.get("score") is not None:
+                    eng = "score %s" % (int(r["score"]) if float(r["score"]).is_integer() else round(r["score"], 2))
+                else:
+                    eng = r.get("detail", "")
+            else:
+                eng = ""
+            own = " ".join(x for x in (r.get("owner"), r.get("country")) if x)
+            p = self.app.providers.get(pid)
+            rows.append(("r:" + pid, (self._pname(pid), verdict_text(r), r["sev"] if r["status"] == "ok" else "no data", eng, own,
+                                      fmt_time(r["t"]), ", ".join(p.hosts) if p else ""),
+                         r["sev"] if r["status"] == "ok" and (r["sev"] in FLAGGED or r["sev"] == "None") else ""))
+        return rows
+
+    def _on_find_select(self, _e=None):
+        g = self._selected_group()
         lines = []
-        if r:
-            lines = ["Indicator: %s (%s)" % (r["q"], r["kind"]), "Result: " + verdict_text(r)]
-            if r.get("status") == "ok":
-                lines.append("Severity: %s   (High = 3+ engines say malicious; Low = 1-2, possible false positive; "
-                             "Review = only 'suspicious')" % severity(r))
-                lines.append("Engines: %d malicious, %d suspicious, %d harmless, %d undetected" % (r["mal"], r["sus"], r["har"], r["und"]))
-                if r.get("rep") is not None:
-                    lines.append("VirusTotal reputation score: %d" % r["rep"])
-            if r.get("owner"):
-                lines.append("Owner / name: %s %s" % (r["owner"], r.get("country") or ""))
-            if r.get("ctx"):
-                lines.append("Seen as: " + r["ctx"])
-            if r.get("note"):
-                lines.append("Note: " + r["note"])
-            lines.append(CAUTION)
+        if g is None:
+            self._detail_sig = None
+            self.sel_title.configure(text="Select a finding above to see the full picture")
+            self._paint_badge(None)
+            _sync_rows(self.tree_src, [])
+        else:
+            self._detail_sig = self._sig(g)
+            self.sel_title.configure(text="%s  %s" % (KIND_LABEL[g["kind"]], g["q"]))
+            self._paint_badge(g["sev"])
+            _sync_rows(self.tree_src, self._src_rows(g))
+            lines = ["%s: %s    overall severity: %s (%s)" % (KIND_LABEL[g["kind"]], g["q"], g["sev"], SEV_LABEL[g["sev"]]),
+                     "Why: " + SEV_MEANING[g["sev"]],
+                     "Sources answering: %d of %d asked; flagging it: %s" % (
+                         g["ok_count"], len(g["results"]), ", ".join(self._pname(x) for x in g["flagged_by"]) or "none"),
+                     "Last checked: " + fmt_time(g["t"]), "", "Per source:"]
+            for pid, r in sorted(g["results"].items()):
+                line = "- %s: %s" % (self._pname(pid), verdict_text(r))
+                if r["status"] == "ok":
+                    line += "  [%s]" % r["sev"]
+                if r.get("owner"):
+                    line += "  owner/name: %s %s" % (r["owner"], r.get("country") or "")
+                if r.get("extras"):
+                    line += "  " + ", ".join("%s: %s" % kv for kv in r["extras"].items())
+                lines.append(line)
+                if r.get("ref"):
+                    lines.append("    " + r["ref"])
+            contacts = self._contacts(g)
+            lines += ["", "Software / services that contacted it (from this PC's traffic):"]
+            if contacts:
+                lines += contacts
+            elif g["kind"] == "file":
+                lines.append("- This is a program file hash; the program is listed under 'Seen as'.")
+            else:
+                lines.append("- None in the current capture (it may have come from an earlier session or a manual check).")
+            seen = ", ".join(sorted(g["ctx"] - {""}))
+            if seen:
+                lines.append("Seen as: " + seen)
+            lines += ["", CAUTION]
         self.detail.configure(state="normal")
         self.detail.delete("1.0", "end")
         self.detail.insert("1.0", "\n".join(lines))
         self.detail.configure(state="disabled")
 
-    def refresh_status(self):
-        app = self.app
-        who = "administrator" if os.name == "nt" else "root"
-        self.priv_lbl.configure(text="Running as %s: %s" % (who, "yes" if is_admin() else "no"))
-        if app.demo:
-            ks = "DEMO: canned results, no network, no key used"
-        elif app.keystore.exists():
-            ks = "API key saved (%s)" % ("encrypted for this Windows user" if app.keystore.scheme == "dpapi"
-                                          else "NOT encrypted: this is not Windows")
-        else:
-            ks = "No API key saved"
-        self.key_status.configure(text=ks)
-        svc = app.intel
-        used = app.intel_cache.used_today()
-        self.state_lbl.configure(text="Status: %s   |   Queue: %d   |   Used today: %d / %d" % (
-            svc.status if app.vt_on() else "Off", svc.queue_size(), used, app.vt_settings()["vt_daily"]))
+    def _on_sw_select(self, _e=None):
+        sel = self.tree_sw.selection()
+        if not sel or self._sum is None:
+            return
+        name = sel[0][2:]
+        v = self._sum["software"].get(name)
+        if v is None:
+            return
+        bits = ["%s (%s)" % (q, SEV_LABEL[sev]) for q, sev in v["flagged_items"]]
+        self.sw_note.configure(text="%s: %d of %d indicators checked were flagged. %s" % (
+            name, v["flagged"], v["checked"], ("Flagged: " + ", ".join(bits[:10]) + (" ..." if len(bits) > 10 else "")) if bits
+            else "None flagged."))
+        if v["flagged_items"]:
+            self._select_finding(v["flagged_items"][0][0])
 
-    def reset_results(self, results):
-        self.results.clear()
-        for r in results:
-            self.results[self._iid(r)] = dict(r)
-        self._render()
+    def _on_alert_select(self, _e=None):
+        sel = self.tree_alert.selection()
+        if sel:
+            self._select_finding(sel[0].split(":", 2)[2])
+
+    def _select_finding(self, q):
+        for iid in self.tree_find.get_children():
+            if iid.split(":", 2)[2] == q:
+                self.tree_find.selection_set(iid)
+                self.tree_find.see(iid)
+                self._on_find_select()
+                return
+
+    # ------------------------------------------------------------------ findings actions
+    def _msg(self, text, error=False):
+        (messagebox.showerror if error else messagebox.showinfo)(APP_NAME, text, parent=self.frame)
+
+    def _check(self):
+        try:
+            self.flash(self.app.intel_check(self.q_var.get()))
+        except ValueError as e:
+            self._msg(str(e), True)
+
+    def _clear(self):
+        self.app.intel_clear()
+        self.clear_view()
+
+    def _copy_report(self):
+        text = self.detail.get("1.0", "end").strip()
+        if text:
+            self.frame.clipboard_clear()
+            self.frame.clipboard_append(text)
+            self.flash("Report copied to the clipboard.")
+
+    def _open_ref(self):
+        import webbrowser
+        g = self._selected_group()
+        refs = []
+        src = self.tree_src.selection()
+        if g and src:
+            r = g["results"].get(src[0][2:])
+            if r and r.get("ref"):
+                refs = [r["ref"]]
+        if g and not refs:
+            refs = [r["ref"] for _, r in sorted(g["results"].items(), key=lambda kv: -SEV_RANK.get(kv[1]["sev"], 0)) if r.get("ref")]
+        if not refs:
+            self._msg("Select a finding whose source has a web page for it.", True)
+        elif not refs[0].startswith("https://"):
+            self._msg("Only https:// pages are opened.", True)
+        elif self.app.demo:
+            self._msg("Demo mode: would open " + refs[0])
+        else:
+            webbrowser.open(refs[0])  # opens your browser; this app sends nothing itself
+
+    # ------------------------------------------------------------------ providers
+    def refresh_providers(self):
+        app = self.app
+        s = app.ti_settings()
+        rows = []
+        for pid, p in app.providers.items():
+            st = s["providers"][pid]
+            key = "not needed" if not p.key_required and not app.keys.get(pid) else ("saved" if app.keys.get(pid) else "missing")
+            rows.append((pid, (p.name + ("" if p.builtin else " (custom)"), ", ".join(p.types), "yes" if st["enabled"] else "no", key,
+                               app.intel.status_of(pid), "%d / %d" % (app.intel_cache.used_today(pid), st["daily"]),
+                               ", ".join(p.hosts)), ""))
+        _sync_rows(self.tree_prov, rows)
+        if self._sel_pid and self._sel_pid not in app.providers:
+            self._sel_pid = None
+        on = [app.providers[pid].name for pid in app.providers if s["providers"][pid]["enabled"]]
+        self.global_lbl.configure(text="Master switch: %s   |   Providers in use: %s   |   Queue: %d   |   Requests today: %d" % (
+            "ON" if s["enabled"] else "off", ", ".join(on) or "none", app.intel.queue_size(), app.intel_cache.total_used_today()))
+        self.problems_lbl.configure(text=("Ignored provider files: " + "; ".join(app.provider_problems)) if app.provider_problems else "")
+        if self.tree_prov.selection():
+            self._sel_pid = self.tree_prov.selection()[0]
+        self._fill_form()
+
+    def _on_prov_select(self, _e=None):
+        sel = self.tree_prov.selection()
+        self._sel_pid = sel[0] if sel else None
+        self._fill_form()
+
+    def _fill_form(self):
+        app = self.app
+        p = app.providers.get(self._sel_pid)
+        custom = p is not None and not p.builtin
+        self.btn_edit.state(["!disabled"] if custom else ["disabled"])
+        self.btn_del.state(["!disabled"] if custom else ["disabled"])
+        if p is None:
+            self.f_title.configure(text="Select a provider")
+            self.f_desc.configure(text="")
+            self.f_sends.configure(text="")
+            self.key_status.configure(text="")
+            return
+        st = app.ti_settings()["providers"][p.id]
+        self.f_title.configure(text=p.name + (" (built in)" if p.builtin else " (custom)"))
+        self.f_desc.configure(text=p.description)
+        self.f_sends.configure(text="Sends %s lookups to: %s" % (", ".join(p.types), ", ".join(p.hosts)))
+        if app.demo:
+            ks = "DEMO: canned answers, no network, no key used"
+        elif app.keys.get(p.id):
+            ks = "API key saved (%s)" % ("encrypted for this Windows user" if app.keystore.scheme == "dpapi" else "NOT encrypted: this is not Windows")
+        else:
+            ks = "No API key saved" + ("" if p.key_required else " (optional for this provider)")
+        self.key_status.configure(text=ks)
+        if self.frame.focus_get() not in (self.key_entry,):
+            self.v_pen.set(bool(st["enabled"]))
+            self.v_prpm.set(st["rpm"])
+            self.v_pdaily.set(st["daily"])
+
+    def _apply_global(self):
+        try:
+            self.app.intel_apply(self.v_master.get(), self.v_ip.get(), self.v_dom.get(), self.v_hash.get())
+        except ValueError as e:
+            self._msg(str(e), True)
+            self.v_master.set(False)
+        self.refresh_providers()
+
+    def _apply_provider(self):
+        pid = self._sel_pid
+        if not pid:
+            return
+        try:
+            rpm, daily = int(self.v_prpm.get()), int(self.v_pdaily.get())
+        except (tk.TclError, ValueError):
+            self._msg("Enter whole numbers for the limits.", True)
+            return
+        try:
+            self.app.intel_set_provider(pid, self.v_pen.get(), rpm, daily)
+        except ValueError as e:
+            self._msg(str(e), True)
+            self.v_pen.set(False)
+        self.refresh_providers()
+
+    def _save_key(self):
+        if not self._sel_pid:
+            self._msg("Select a provider first.", True)
+            return
+        try:
+            self.app.intel_save_key(self._sel_pid, self.key_var.get().strip())
+        except (ValueError, OSError) as e:
+            self._msg(str(e), True)
+            return
+        self.key_var.set("")  # never keep the key in the widget
+        self.refresh_providers()
+
+    def _remove_key(self):
+        if self._sel_pid:
+            self.app.intel_remove_key(self._sel_pid)
+            self.refresh_providers()
+
+    def _copy_definition(self):
+        p = self.app.providers.get(self._sel_pid)
+        if p:
+            self.frame.clipboard_clear()
+            self.frame.clipboard_append(json.dumps(p.to_spec(), indent=2))
+            self.flash("Definition of %s copied. Change the id and name, then use Add provider to make your own variant." % p.name)
+
+    def _edit_provider(self):
+        p = self.app.providers.get(self._sel_pid)
+        if p is not None and not p.builtin:
+            self._provider_dialog(json.dumps(p.to_spec(), indent=2), "Edit provider")
+
+    def _remove_provider(self):
+        p = self.app.providers.get(self._sel_pid)
+        if p is not None and not p.builtin and messagebox.askokcancel(
+                APP_NAME, "Remove the provider %s and its saved key?" % p.name, parent=self.frame):
+            self.app.intel_remove_provider(p.id)
+            self._sel_pid = None
+            self.refresh_providers()
+
+    def _validate_text(self, text):
+        """Check pasted provider JSON. Returns (spec or None, message for the user)."""
+        try:
+            spec = json.loads(text)
+        except JSON_ERRORS as e:
+            return None, "Not valid JSON: %s" % e
+        try:
+            p = validate_provider(spec)
+        except ValueError as e:
+            return None, str(e)
+        return spec, "Looks valid. Indicators (%s) and your API key will be sent to: %s" % (", ".join(p.types), ", ".join(p.hosts))
+
+    def _provider_dialog(self, text, title):
+        t = self.colors
+        w = tk.Toplevel(self.frame)
+        w.title(title)
+        w.transient(self.frame.winfo_toplevel())
+        w.configure(bg=t["bg"])
+        f = ttk.Frame(w, padding=12)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text="Describe your threat-intel source as JSON (field reference: docs/THREAT_INTEL_PROVIDERS.md).",
+                  style="Note.TLabel").pack(anchor="w")
+        box = tk.Text(f, width=96, height=26, wrap="none", font=self.app.hexfont, bg=t["panel"], fg=t["fg"],
+                      insertbackground=t["fg"], selectbackground=t["sel"], selectforeground=t["selfg"], borderwidth=0,
+                      highlightthickness=1, highlightbackground=t["border"])
+        box.pack(fill="both", expand=True, pady=8)
+        box.insert("1.0", text)
+        msg = ttk.Label(f, text="", style="Note.TLabel", wraplength=760, justify="left")
+        msg.pack(fill="x")
+
+        def validate():
+            spec, text_ = self._validate_text(box.get("1.0", "end"))
+            msg.configure(text=text_)
+            return spec
+
+        def save():
+            spec = validate()
+            if spec is None:
+                return
+            try:
+                self.app.intel_add_provider(spec)
+            except (ValueError, OSError) as e:
+                msg.configure(text=str(e))
+                return
+            w.destroy()
+            self.refresh_providers()
+        bar = ttk.Frame(f)
+        bar.pack(fill="x", pady=(8, 0))
+        b1 = RButton(bar, "Save", command=save, kind="primary", on="bg")
+        b1.pack(side="right", padx=(6, 0))
+        RButton(bar, "Cancel", command=w.destroy, on="bg").pack(side="right", padx=(6, 0))
+        RButton(bar, "Validate", command=validate, on="bg").pack(side="right")
+        b1.apply(t)
+        try:
+            w.wait_visibility()
+            w.grab_set()
+        except tk.TclError:
+            pass  # some window managers refuse the grab; the dialog still works
+        return w
 
 
 class App:
@@ -2945,7 +4589,7 @@ class App:
         self.ifaces = discover_interfaces(demo)
         self.stats = Stats({"127.0.0.1", "::1"} | ({DemoBackend.LOCAL} if demo else host_addresses()))
         self.dns_map = {}
-        self.intel_results = queue.Queue()
+        self.intel_results = queue.Queue(maxsize=10000)
         self.intel_cache = IntelCache(persist=not demo)
         self.intel_cache.load()
         self.keystore = KeyStore()
@@ -2953,8 +4597,15 @@ class App:
                                   hash_fn=demo_hash if demo else None)
         if demo:
             self.intel.interval_override = 0.15
-        self._vt_key = "DEMO" if demo else self.keystore.load()
-        self._intel_seen, self._intel_hits = set(), set()
+        self.providers = builtin_providers()
+        self.provider_problems = []
+        if not demo:
+            custom, self.provider_problems = load_custom_providers()
+            self.providers.update(custom)
+        self.keys = ({pid: "DEMO-KEY-0000" for pid in self.providers} if demo
+                     else {pid: self.keystore.load(pid) for pid in self.providers})
+        self.keys = {k: v for k, v in self.keys.items() if v}
+        self._intel_seen = set()
 
         root.title(APP_NAME + (" [DEMO - synthetic data]" if demo else ""))
         try:
@@ -2962,17 +4613,16 @@ class App:
             root.iconphoto(True, self._icon)
         except tk.TclError:
             pass
-        root.geometry("1180x720")
-        root.minsize(760, 480)
+        root.geometry("1280x780")
+        root.minsize(900, 560)
         self._build_menu()
         self._build_ui()
         self.apply_theme()
+        self._intel_sync()
         if not demo:
             self.intel_view.reset_results(self.intel_cache.recent())
-            self._intel_hits = {(r["kind"], r["q"]) for r in self.intel_cache.recent() if severity(r) in ("High", "Low", "Review")}
             if self.intel_cache.warning:
                 self.notice = self.intel_cache.warning
-        self._intel_sync()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.bind("<F5>", lambda e: self.start())
         root.bind("<F6>", lambda e: self.stop())
@@ -2981,6 +4631,8 @@ class App:
         for n, frame in enumerate((self.tab_packets, self.tab_dash, self.tab_intel), 1):
             root.bind("<Control-Key-%d>" % n, lambda e, f=frame: (self.nb.select(f), "break")[1])
         self._closing = False
+        self._err_seen = {}
+        root.report_callback_exception = self._on_callback_error
         self._after_id = root.after(TICK_MS, self._tick)
         self._exit_id = root.after(int(exit_after * 1000), self._exit_after) if exit_after else None
 
@@ -3024,44 +4676,79 @@ class App:
             menu.grab_release()
 
     def _build_ui(self):
-        outer = ttk.Frame(self.root, padding=12)
+        outer = ttk.Frame(self.root)
         outer.pack(fill="both", expand=True)
-        bar = Card(outer, pad=8)
+        # ---- sidebar: logo, the three screens, export/settings/about, quiet bubbles
+        self.side = ttk.Frame(outer, style="Side.TFrame", width=max(190, round(200 * ui_scale(self.root))))
+        self.side.pack(side="left", fill="y")
+        self.side.pack_propagate(False)
+        SideArt(self.side, "logo").pack(fill="x")
+        main = ttk.Frame(outer, padding=12)
+        main.pack(side="left", fill="both", expand=True)
+        self.nb = TabView(main, side=self.side)
+        self.nb.bar.pack(fill="x", padx=10, pady=(4, 6))
+        ttk.Separator(self.side, orient="horizontal").pack(fill="x", padx=14, pady=6)
+        for label, fn in (("Reports / Exports", None), ("Settings", self.settings_dialog), ("About", self.about)):
+            b = RButton(self.side, label, kind="nav", on="side", anchor="w")
+            b.pack(fill="x", padx=10, pady=2)
+            if fn is None:
+                b.command = (lambda bb=b: self._popup(self.m_file, bb))
+            else:
+                b.command = fn
+        SideArt(self.side, "bubbles").pack(side="bottom", fill="x")
+
+        # ---- top bar: name, live status, search/filter, theme switcher, settings; then menus, interface and capture controls
+        bar = Card(main, pad=8)
         bar.pack(fill="x")
-        row = bar.body
+        row = ttk.Frame(bar.body, style="Card.TFrame")
+        row.pack(fill="x")
+        ttk.Label(row, text=APP_NAME, style="Title.TLabel").pack(side="left")
+        self.live_lbl = tk.Label(row, text=" Idle ", padx=8, pady=1, bd=0)
+        self.live_lbl.pack(side="left", padx=10)
+        self.live_info = ttk.Label(row, text="", style="Muted.TLabel")
+        self.live_info.pack(side="left")
+        self.btn_theme = RButton(row, "Light mode", command=self._toggle_theme)
+        self.btn_theme.pack(side="right")
+        RButton(row, "Settings", command=self.settings_dialog).pack(side="right", padx=6)
+        self.filter_var = tk.StringVar()
+        qe = ttk.Entry(row, textvariable=self.filter_var, width=26)
+        qe.pack(side="right", padx=6)
+        qe.bind("<Return>", lambda e: self._quick_filter())
+        ttk.Label(row, text="Filter packets:", style="Card.TLabel").pack(side="right")
+        row2 = ttk.Frame(bar.body, style="Card.TFrame")
+        row2.pack(fill="x", pady=(6, 0))
         for label, menu in (("File", self.m_file), ("Capture", self.m_cap), ("View", self.m_view), ("Help", self.m_help)):
-            b = RButton(row, label, kind="flat")
+            b = RButton(row2, label, kind="flat")
             b.command = (lambda m=menu, bb=b: self._popup(m, bb))
             b.pack(side="left", padx=(0, 2))
-        ttk.Separator(row, orient="vertical").pack(side="left", fill="y", padx=10, pady=2)
-        ttk.Label(row, text="Interface:", style="Card.TLabel").pack(side="left")
+        ttk.Separator(row2, orient="vertical").pack(side="left", fill="y", padx=10, pady=2)
+        ttk.Label(row2, text="Interface:", style="Card.TLabel").pack(side="left")
         labels = [i["label"] for i in self.ifaces]
         self.iface_var = tk.StringVar(value=self.cfg["interface"] if self.cfg["interface"] in labels else (labels[0] if labels else ""))
-        self.iface_box = ttk.Combobox(row, textvariable=self.iface_var, values=labels, state="readonly", width=52)
+        self.iface_box = ttk.Combobox(row2, textvariable=self.iface_var, values=labels, state="readonly", width=44)
         self.iface_box.pack(side="left", padx=(6, 10))
-        self.btn_start = RButton(row, "Start", command=self.start, kind="primary")
+        self.iface_box.bind("<<ComboboxSelected>>", lambda e: self._update_live())
+        self.btn_start = RButton(row2, "Start", command=self.start, kind="primary")
         self.btn_start.pack(side="left")
-        self.btn_stop = RButton(row, "Stop", command=self.stop)
+        self.btn_stop = RButton(row2, "Stop", command=self.stop)
         self.btn_stop.state(["disabled"])
         self.btn_stop.pack(side="left", padx=6)
-        RButton(row, "Clear", command=self.clear).pack(side="left")
+        RButton(row2, "Clear", command=self.clear).pack(side="left")
 
-        self.nb = TabView(outer)
         self.nb.pack(fill="both", expand=True, pady=(10, 0))
         self.tab_packets = ttk.Frame(self.nb)
         self.tab_dash = ttk.Frame(self.nb)
         self.tab_intel = ttk.Frame(self.nb)
-        self.nb.add(self.tab_packets, "Packets")
-        self.nb.add(self.tab_dash, "Dashboard")
-        self.nb.add(self.tab_intel, "Threat Intel")
+        self.nb.add(self.tab_packets, "Live Packets")
+        self.nb.add(self.tab_dash, "Network Dashboard")
+        self.nb.add(self.tab_intel, "Threat Intelligence")
         self.dash = DashboardView(self.tab_dash, self)
         self.intel_view = ThreatIntelView(self.tab_intel, self)
         self.nb.bind("<<NotebookTabChanged>>", self._tab_changed)
 
         fc = Card(self.tab_packets, pad=8)
         fc.pack(fill="x", pady=(0, 10))
-        ttk.Label(fc.body, text="Filter:", style="Card.TLabel").pack(side="left")
-        self.filter_var = tk.StringVar()
+        ttk.Label(fc.body, text="Display filter:", style="Card.TLabel").pack(side="left")
         self.filter_entry = ttk.Entry(fc.body, textvariable=self.filter_var)
         self.filter_entry.pack(side="left", fill="x", expand=True, padx=8)
         self.filter_entry.bind("<Return>", lambda e: self.apply_filter())
@@ -3112,7 +4799,7 @@ class App:
         bottom.add(hc, weight=1)
         self.paned.add(bottom, weight=2)
 
-        sb = ttk.Frame(outer)
+        sb = ttk.Frame(main)
         sb.pack(fill="x", pady=(10, 0))
         ttk.Label(sb, text=SCOPE_NOTE, style="Note.TLabel").pack(side="right", padx=(12, 0))
         self.status = ttk.Label(sb, text="Ready.")
@@ -3122,14 +4809,15 @@ class App:
         if self.dash.visible():
             self.dash.refresh(force=True)
         elif self.nb.select() == str(self.tab_intel):
-            self.intel_view.refresh_status()
+            self.intel_view.refresh(force=True)
 
     # ---- theme
     def apply_theme(self):
         name = "dark" if self.dark.get() else "light"
         t = THEMES[name]
         st = ttk.Style(self.root)
-        st.theme_use("clam")
+        if st.theme_use() != "clam":
+            st.theme_use("clam")
         self.root.configure(bg=t["bg"])
         st.configure(".", background=t["bg"], foreground=t["fg"], fieldbackground=t["field"], bordercolor=t["border"],
                      lightcolor=t["border"], darkcolor=t["border"], focuscolor=t["accent"], troughcolor=t["bg"])
@@ -3137,10 +4825,17 @@ class App:
         title_font.configure(weight="bold", size=tkfont.nametofont("TkDefaultFont").cget("size") + 1)
         self._title_font = title_font
         st.configure("Card.TFrame", background=t["panel"])
+        st.configure("Side.TFrame", background=t["side"])
+        st.configure("Section.TLabel", background=t["bg"], foreground=t["accent_hover"], font=title_font)
+        st.configure("Icon.TLabel", background=t["panel"], foreground=t["accent"])
         st.configure("Card.TLabel", background=t["panel"], foreground=t["fg"])
         st.configure("Muted.TLabel", background=t["panel"], foreground=t["muted"])
         st.configure("Note.TLabel", background=t["bg"], foreground=t["muted"])
         st.configure("Title.TLabel", background=t["panel"], foreground=t["fg"], font=title_font)
+        big_font = tkfont.nametofont("TkDefaultFont").copy()
+        big_font.configure(weight="bold", size=tkfont.nametofont("TkDefaultFont").cget("size") + 12)
+        self._big_font = big_font
+        st.configure("Big.TLabel", background=t["panel"], foreground=t["fg"], font=big_font)
         st.configure("Card.TCheckbutton", background=t["panel"], foreground=t["fg"], indicatorbackground=t["field"],
                      indicatorforeground=t["accent_fg"], upperbordercolor=t["border"], lowerbordercolor=t["border"],
                      focuscolor=t["accent"])
@@ -3190,9 +4885,18 @@ class App:
             self.tree.tag_configure(tag, background=colour, foreground=t["fg"])
         self.hex.configure(bg=t["panel"], fg=t["fg"], insertbackground=t["fg"], selectbackground=t["sel"],
                            selectforeground=t["selfg"])
-        self.intel_view.apply_theme(t)
+        self.intel_view.apply_theme(t, name)
         self.dash.apply_theme(t, name)
+        self.btn_theme.set_text("Light mode" if name == "dark" else "Dark mode")
+        self._update_live()
         self._dark_titlebar(name == "dark")
+        # ttk widgets do not always repaint after a style change until their size changes (the "panels stay light
+        # until I maximise" bug): tell every ttk widget its theme changed, then flush pending drawing now.
+        try:
+            self.root.tk.call("ttk::ThemeChanged")
+        except tk.TclError:
+            pass
+        self.root.update_idletasks()
 
     def _dark_titlebar(self, on):
         """Best effort: ask Windows 10/11 for a dark title bar so the whole window is dark."""
@@ -3213,75 +4917,168 @@ class App:
         self.apply_theme()
         save_config(self.cfg)
 
-    # ---- threat intelligence (optional; off by default)
-    def vt_settings(self):
-        if self.demo:
-            return {"vt_enabled": True, "vt_rpm": 60, "vt_daily": 500, "vt_auto_ip": True, "vt_auto_domain": True,
-                    "vt_auto_hash": True}
-        return {k: self.cfg[k] for k in ("vt_enabled", "vt_rpm", "vt_daily", "vt_auto_ip", "vt_auto_domain", "vt_auto_hash")}
+    def _toggle_theme(self):
+        self.dark.set(not self.dark.get())
+        self.on_theme()
 
-    def vt_on(self):
-        return bool(self.vt_settings()["vt_enabled"] and self._vt_key)
+    def _quick_filter(self):
+        """Top-bar filter box: show the Live Packets screen and apply what was typed."""
+        self.nb.select(self.tab_packets)
+        self.apply_filter()
+
+    def _update_live(self):
+        """Live-monitoring pill and interface info in the top bar."""
+        t = THEMES["dark" if self.dark.get() else "light"]
+        if self.running:
+            self.live_lbl.configure(text=" \u25cf Live monitoring%s " % (" (demo data)" if self.demo else ""),
+                                    bg=t["live"], fg=on_color(t["live"]))
+        else:
+            self.live_lbl.configure(text=" \u25cb Idle ", bg=t["head"], fg=t["fg"])
+        info = "Interface: " + (self.iface_var.get() or "none")
+        if self.running and self.backend is not None:
+            info += "   |   Backend: " + self.backend.label
+        self.live_info.configure(text=info)
+
+    # ---- threat intelligence (optional; off by default)
+    def ti_settings(self):
+        if self.demo:
+            return {"enabled": True, "auto_ip": True, "auto_domain": True, "auto_hash": True,
+                    "providers": {pid: {"enabled": True, "rpm": 60, "daily": 500} for pid in self.providers}}
+        c = self.cfg
+        provs = {}
+        for pid, p in self.providers.items():
+            st = c["providers"].get(pid, {})
+            provs[pid] = {"enabled": bool(st.get("enabled")), "rpm": st.get("rpm") or p.rpm, "daily": st.get("daily") or p.daily}
+        return {"enabled": c["ti_enabled"], "auto_ip": c["ti_auto_ip"], "auto_domain": c["ti_auto_domain"],
+                "auto_hash": c["ti_auto_hash"], "providers": provs}
+
+    def ti_on(self):
+        return bool(self.intel.master and any(self.intel.usable(pid) for pid in self.providers))
+
+    def _provider_ready(self, pid, st):
+        p = self.providers[pid]
+        return bool(st["providers"][pid]["enabled"] and (self.keys.get(pid) or not p.key_required))
 
     def _intel_sync(self):
-        s = self.vt_settings()
-        if s["vt_enabled"] and self._vt_key:
-            self.intel.configure(self._vt_key, s["vt_rpm"], s["vt_daily"])
+        s = self.ti_settings()
+        self.intel.configure(self.providers, s["providers"], self.keys, s["enabled"])
+        if s["enabled"]:
             self.intel.start()
         else:
             self.intel.stop()
 
-    def intel_apply(self, enabled, rpm, daily, auto_ip, auto_dom, auto_hash):
+    def _save_cfg(self, **changes):
+        self.cfg.update(validate_config({**self.cfg, **changes}))
+        save_config(self.cfg)
+
+    def intel_apply(self, master, auto_ip, auto_dom, auto_hash):
         if self.demo:
             return
-        if enabled and not self._vt_key:
-            raise ValueError("Save a VirusTotal API key first.")
-        self.cfg.update(validate_config({**self.cfg, "vt_enabled": bool(enabled), "vt_rpm": rpm, "vt_daily": daily,
-                                         "vt_auto_ip": bool(auto_ip), "vt_auto_domain": bool(auto_dom),
-                                         "vt_auto_hash": bool(auto_hash)}))
-        save_config(self.cfg)
+        s = self.ti_settings()
+        if master and not any(self._provider_ready(pid, s) for pid in self.providers):
+            raise ValueError("Enable at least one provider first (and save its API key if it needs one).")
+        self._save_cfg(ti_enabled=bool(master), ti_auto_ip=bool(auto_ip), ti_auto_domain=bool(auto_dom),
+                       ti_auto_hash=bool(auto_hash))
         self._intel_sync()
 
-    def intel_save_key(self, key):
-        if self.demo:
-            raise ValueError("Demo mode never uses a real API key.")
-        self.keystore.save(key)
-        self._vt_key = key
-
-    def intel_remove_key(self):
+    def intel_set_provider(self, pid, enabled=None, rpm=None, daily=None):
         if self.demo:
             return
-        self.keystore.clear()
-        self._vt_key = None
-        self.cfg["vt_enabled"] = False
-        save_config(self.cfg)
+        p = self.providers.get(pid)
+        if p is None:
+            raise ValueError("Unknown provider.")
+        st = dict(self.cfg["providers"].get(pid, {}))
+        if enabled is not None:
+            if enabled and p.key_required and not self.keys.get(pid):
+                raise ValueError("Save an API key for %s first." % p.name)
+            st["enabled"] = bool(enabled)
+        if rpm is not None:
+            if not 1 <= rpm <= 60:
+                raise ValueError("Requests per minute must be from 1 to 60.")
+            st["rpm"] = rpm
+        if daily is not None:
+            if not 1 <= daily <= 100000:
+                raise ValueError("The daily limit must be from 1 to 100000.")
+            st["daily"] = daily
+        provs = dict(self.cfg["providers"])
+        provs[pid] = st
+        self._save_cfg(providers=provs)
+        self._intel_sync()
+
+    def intel_save_key(self, pid, key):
+        if self.demo:
+            raise ValueError("Demo mode never uses a real API key.")
+        if pid not in self.providers:
+            raise ValueError("Select a provider first.")
+        self.keystore.save(pid, key)
+        self.keys[pid] = key
+        self._intel_sync()
+
+    def intel_remove_key(self, pid):
+        if self.demo or pid not in self.providers:
+            return
+        self.keystore.clear(pid)
+        self.keys.pop(pid, None)
+        provs = dict(self.cfg["providers"])
+        if self.providers[pid].key_required and pid in provs:
+            provs[pid] = dict(provs[pid], enabled=False)
+        self._save_cfg(providers=provs)
+        self._intel_sync()
+
+    def intel_add_provider(self, spec):
+        if self.demo:
+            raise ValueError("Demo mode does not save providers.")
+        p = save_custom_provider(spec)
+        self.providers[p.id] = p
+        k = self.keystore.load(p.id)
+        if k:
+            self.keys[p.id] = k
+        self._intel_sync()
+        return p
+
+    def intel_remove_provider(self, pid):
+        p = self.providers.get(pid)
+        if self.demo or p is None or p.builtin:
+            return
+        delete_custom_provider(pid)
+        self.keystore.clear(pid)
+        del self.providers[pid]
+        self.keys.pop(pid, None)
+        provs = dict(self.cfg["providers"])
+        provs.pop(pid, None)
+        self._save_cfg(providers=provs)
         self._intel_sync()
 
     def intel_check(self, text):
         kind, value = classify_indicator(text, allow_private=self.demo)
-        if not self.vt_on():
-            raise ValueError("Save an API key, then tick 'Enable VirusTotal lookups' first.")
+        if not self.intel.master:
+            raise ValueError("Turn on lookups first (Providers tab): enable a provider, save its key if it needs one, "
+                             "then tick the master switch.")
         out = self.intel.submit(kind, value, ctx="manual check", manual=True)
-        return {"queued": "Queued. The result appears below (your rate limit applies).",
+        if out == "none":
+            raise ValueError("No enabled provider handles %s lookups. Enable one that does in the Providers tab." % kind)
+        return {"queued": "Queued. The result appears below (each provider's rate limit applies).",
                 "cached": "Shown from the local cache; no request was sent.",
                 "duplicate": "Already queued.", "full": "The lookup queue is full; try again shortly."}[out]
 
     def intel_clear(self):
         self.intel_cache.clear()
-        self._intel_hits.clear()
 
     def intel_label(self, ip):
-        r = self.intel_cache.peek("ip", ip)
-        if not r:
+        rs = self.intel_cache.peek_all("ip", ip)
+        if not rs:
             return ""
-        return "VT %d/%d" % (r["mal"] + r["sus"], engines(r)) if r["status"] == "ok" else "VT: no data"
+        oks = [r for r in rs if r["status"] == "ok"]
+        if not oks:
+            return "no data"
+        return "%s (%d/%d)" % (worst_severity([r["sev"] for r in oks]), sum(1 for r in oks if r["sev"] in FLAGGED), len(oks))
 
     def _intel_feed(self):
-        s = self.vt_settings()
-        if not (s["vt_enabled"] and self._vt_key):
+        s = self.ti_settings()
+        if not s["enabled"]:
             return
         svc, seen, budget = self.intel, self._intel_seen, 20
-        if s["vt_auto_ip"]:
+        if s["auto_ip"]:
             for f in list(self.stats.flows.values()):
                 ip = f.remote
                 if ip in seen:
@@ -3291,10 +5088,11 @@ class App:
                     continue
                 if budget <= 0:
                     break
-                if svc.submit("ip", ip, ctx=f.app) != "full":
+                out = svc.submit("ip", ip, ctx=f.app)
+                if out not in ("full", "none"):
                     seen.add(ip)
                     budget -= 1
-        if s["vt_auto_domain"]:
+        if s["auto_domain"]:
             for name in list(self.dns_map.values()):
                 key = "d:" + name
                 if key in seen:
@@ -3306,10 +5104,10 @@ class App:
                     continue
                 if budget <= 0:
                     break
-                if svc.submit("domain", val, ctx="DNS answer") != "full":
+                if svc.submit("domain", val, ctx="DNS answer") not in ("full", "none"):
                     seen.add(key)
                     budget -= 1
-        if s["vt_auto_hash"] and self.attributor is not None:
+        if s["auto_hash"] and self.attributor is not None:
             for path in list(self.attributor.names.paths):
                 key = "p:" + path
                 if key in seen:
@@ -3319,24 +5117,25 @@ class App:
                     continue
                 if budget <= 0:
                     break
-                if svc.submit("path", path, ctx=ntpath.basename(path)) != "full":
+                if svc.submit_path(path, ntpath.basename(path)) not in ("full", "none"):
                     seen.add(key)
                     budget -= 1
         if len(seen) > 20000:
             seen.clear()
 
     def _drain_intel(self):
+        got = False
         while True:
             try:
                 res = self.intel_results.get_nowait()
             except queue.Empty:
-                return
+                break
+            got = True
             self.intel_view.add_result(res)
-            sev = severity(res)
-            if sev in ("High", "Low", "Review"):
-                self._intel_hits.add((res["kind"], res["q"]))
-                if sev == "High":
-                    self.notice = "Threat intel: High detection for %s %s" % (res["kind"], res["q"])
+            if res.get("status") == "ok" and res.get("sev") == "High":
+                self.notice = "Threat intel: High detection for %s %s" % (res["kind"], res["q"])
+        if got and self.intel_view.visible():
+            self.intel_view.refresh(force=True)
 
     # ---- capture control
     def _entry(self):
@@ -3385,6 +5184,7 @@ class App:
         self.thread.start()
         self.btn_start.state(["disabled"])
         self.btn_stop.state(["!disabled"])
+        self._update_live()
         self.notice = "Capturing via: " + backend.label
         if self.attributor is None and not self.demo:
             self.notice += " (no process attribution)"
@@ -3424,6 +5224,7 @@ class App:
             self.refresher = None
         self.btn_start.state(["!disabled"])
         self.btn_stop.state(["disabled"])
+        self._update_live()
 
     def clear(self, force=False):
         self.store.clear()
@@ -3505,11 +5306,32 @@ class App:
                 self._intel_feed()
                 self._update_status()
                 self.dash.refresh()
-                if self.nb.select() == str(self.tab_intel):
-                    self.intel_view.refresh_status()
+                self.intel_view.refresh()
+        except Exception as e:  # one bad tick must not stop the window from updating
+            self._report_error("update", e)
         finally:
             if not self._closing:
                 self._after_id = self.root.after(TICK_MS, self._tick)
+
+    def _on_callback_error(self, exc, val, tb):
+        self._report_error("action", val if isinstance(val, BaseException) else exc)
+
+    def _report_error(self, where, exc):
+        """Show an unexpected error once per minute per kind, keep running, never write or send anything."""
+        key = (where, type(exc).__name__, str(exc)[:80])
+        now = time.monotonic()
+        self.notice = "Internal error (%s): %s" % (where, type(exc).__name__)
+        if now - self._err_seen.get(key, -1e9) < 60:
+            return
+        if len(self._err_seen) > 50:
+            self._err_seen.clear()
+        self._err_seen[key] = now
+        try:
+            messagebox.showerror(APP_NAME, "An unexpected error occurred while handling an %s:\n\n%s: %s\n\n"
+                                 "The program keeps running. If it keeps happening, please report it "
+                                 "(without private data)." % (where, type(exc).__name__, safe_text(str(exc), 200)))
+        except Exception:
+            pass
 
     def _learn(self, answers):
         for name, ip in answers:
@@ -3522,7 +5344,8 @@ class App:
         extra = ""
         if self.attributor is not None and self.attributor.error:
             extra = "  |  " + self.attributor.error
-        hits = "   Threat intel: %d with detections" % len(self._intel_hits) if self._intel_hits else ""
+        nflag = self.intel_view.flagged_count()
+        hits = "   Threat intel: %d with detections" % nflag if nflag else ""
         self.status.configure(text="Packets: %d shown / %d stored / %d seen   Viewer drops: %d   %s%s%s" % (
             len(self.rows), len(self.store), self.store.total, drops, self.notice, hits, extra))
 
@@ -3691,13 +5514,22 @@ class App:
             w.destroy()
         b = ttk.Frame(f)
         b.grid(row=4, column=0, columnspan=2, sticky="e")
-        ttk.Button(b, text="Cancel", command=w.destroy).pack(side="right", padx=4)
-        ttk.Button(b, text="OK", command=ok).pack(side="right")
-        w.grab_set()
+        t = THEMES["dark" if self.dark.get() else "light"]
+        cancel_btn = RButton(b, "Cancel", command=w.destroy, on="bg")
+        cancel_btn.pack(side="right", padx=4)
+        ok_btn = RButton(b, "OK", command=ok, kind="primary", on="bg")
+        ok_btn.pack(side="right")
+        for rb in (cancel_btn, ok_btn):
+            rb.apply(t)  # dialogs are their own toplevel, so the app's theme list does not reach them
+        try:
+            w.wait_visibility()
+            w.grab_set()
+        except tk.TclError:
+            pass
 
     def about(self):
         messagebox.showinfo(APP_NAME, "%s %s\nGPL-3.0-or-later. Offline by default. The only network activity this program can ever start is the optional "
-                            "VirusTotal lookups you enable in the Threat Intel tab (public IPs, domains and file hashes only, with your own key).\n\n"
+                            "threat-intel lookups you enable in the Threat Intel tab (public IPs, domains and file hashes only, to the providers you choose, with your own keys).\n\n"
                             "What it can see:\n"
                             "- Raw-socket backend: IPv4 packets to/from this PC on the chosen address. No IPv6, no loopback, no Ethernet headers.\n"
                             "- Npcap backend (optional, separate install): Ethernet frames, IPv4, IPv6, ARP, loopback adapter.\n"
@@ -3715,6 +5547,8 @@ class App:
     def shutdown(self):
         """Stop capture threads and cancel timers (used by on_close and by tests)."""
         self._closing = True
+        self.dash.cancel_jobs()
+        self.intel_view.cancel_jobs()
         for aid in (self._after_id, self._exit_id):
             if aid:
                 try:

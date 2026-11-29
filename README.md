@@ -1,21 +1,22 @@
 # InetGateway
 
 A small, Wireshark-style traffic viewer for **Windows 10/11 and Linux**, with a per-application **dashboard**. One Python file, standard library only, rounded light and true-black dark themes.
-**Offline by default**: the only network activity it can ever start is the optional VirusTotal lookups you switch on yourself.
+**Offline by default**: the only network activity it can ever start is the optional threat-intelligence lookups you switch on yourself, to the providers you choose.
 
 ![Packets tab, dark theme (demo data)](docs/images/packets-dark.png)
 ![Dashboard, light theme (demo data)](docs/images/dashboard-light.png)
 
-> **Status: beta (0.x).** The decoders, dashboard, Linux capture and VirusTotal logic are tested (see [Verification](#verification)). The Windows capture paths (raw socket, Npcap) and the real VirusTotal calls have **not** yet been run on real Windows hardware / against the live service by the author. Screenshots show clearly labelled demo data.
+> **Status: beta (0.x).** The decoders, dashboard, Linux capture and the threat-intel engine are tested (see [Verification](#verification)). The Windows capture paths (raw socket, Npcap) and real requests to the threat-intel services have **not** yet been run on real Windows hardware / against the live services by the author. Screenshots show clearly labelled demo data.
 
 ## What it does
 
 - **Packets tab**: live capture, decoded layers, hex view, display filters, save/open `.pcap`, CSV export. Decodes Ethernet/VLAN, IPv4, IPv6, ARP, TCP, UDP, ICMP/ICMPv6, IGMP and DNS/mDNS.
 - **Dashboard tab**: which software or service used the network, what it sent and received, to and from which address (with DNS names learned from DNS answers), when, a throughput graph, pie chart and top-remote bar chart.
-- **Threat Intel tab**: optional, off-by-default [VirusTotal](docs/THREAT_INTEL.md) checks of remote IPs, domains and program hashes with your own API key; results appear next to the software involved. It only reports: it never blocks, kills or quarantines anything.
+- **Threat Intel tab**: optional, off-by-default checks of remote IPs, domains and program hashes against sources **you choose**. [VirusTotal, AbuseIPDB and GreyNoise](docs/THREAT_INTEL.md) are built in, and you can [add your own tool](docs/THREAT_INTEL_PROVIDERS.md) with a small JSON definition. It has a dashboard (severity pie, checks-per-hour graph, most serious indicators, recent detections, software involved), a findings list and a providers page. It only reports: it never blocks, kills or quarantines anything.
 - Process attribution from the OS connection tables (Windows) or `/proc` (Linux), with Windows service names and systemd unit names.
 
-![Threat Intel tab, dark theme (demo data)](docs/images/threat-intel-dark.png)
+![Threat Intel dashboard, dark theme (demo data)](docs/images/threat-intel-dark.png)
+![Threat Intel providers, light theme (demo data)](docs/images/threat-intel-providers-light.png)
 
 ## Install
 
@@ -43,18 +44,18 @@ Full explanation: [docs/NETWORK_MONITORING.md](docs/NETWORK_MONITORING.md).
 
 ## Privacy in one paragraph
 
-Packets stay in memory unless you save them. With lookups off (default) no network connection is started: no telemetry, no update checks, no accounts. If you enable VirusTotal lookups, only public IPs, public domain names and file SHA-256 hashes are sent, with your key, over HTTPS to `www.virustotal.com`; never file contents or paths, packet data, or private addresses. Everything stored and sent: [docs/PRIVACY.md](docs/PRIVACY.md).
+Packets stay in memory unless you save them. With lookups off (default) no network connection is started: no telemetry, no update checks, no accounts. If you enable lookups, only public IPs, public domain names and file SHA-256 hashes are sent, with your own keys, over HTTPS, only to the providers you enabled and only for the indicator types they handle; never file contents or paths, packet data, or private addresses. Everything stored and sent: [docs/PRIVACY.md](docs/PRIVACY.md).
 
 ## Documentation
 
-[User guide](docs/USER_GUIDE.md) · [Network monitoring and limits](docs/NETWORK_MONITORING.md) · [Threat intelligence](docs/THREAT_INTEL.md) · [Privacy](docs/PRIVACY.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Architecture](docs/ARCHITECTURE.md) · [Development](docs/DEVELOPMENT.md) · [Releasing](docs/RELEASING.md) · [Security policy](SECURITY.md) · [Changelog](CHANGELOG.md)
+[User guide](docs/USER_GUIDE.md) · [Network monitoring and limits](docs/NETWORK_MONITORING.md) · [Threat intelligence](docs/THREAT_INTEL.md) · [Add your own provider](docs/THREAT_INTEL_PROVIDERS.md) · [Privacy](docs/PRIVACY.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Architecture](docs/ARCHITECTURE.md) · [Development](docs/DEVELOPMENT.md) · [Releasing](docs/RELEASING.md) · [Security policy](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 ## Verification
 
-What was actually run (Linux, Python 3.12, virtual display, root for capture): **107 automated tests, 106 run and passed, 1 skipped** (no IPv6 loopback on the test machine). They cover decoders (including ~20,000 fuzzed packets without a crash), filters, bounded storage and queues, pcap/CSV, settings corruption, process attribution, the dashboard statistics, the VirusTotal engine (fake responders only; a guard fails the test if the real network function is called), the GUI in demo mode, and **real loopback captures on Linux with exact packet and byte counts and attribution to the test's own process**.
+What was actually run (Linux, Python 3.12, virtual display, root for capture): **152 automated tests, 151 run and passed, 1 skipped** (no IPv6 loopback on the test machine). They cover decoders (including ~20,000 fuzzed packets without a crash), filters, bounded storage and queues, pcap/CSV, settings corruption, process attribution, the dashboard statistics, the threat-intel provider framework (about 45 kinds of invalid definition rejected, request building, answer parsing for each built-in provider's shape, per-provider rate limits, daily caps, back-off, key handling, aggregation for the dashboard), the **real fetch code against a local HTTPS server** (certificate verification, headers, POST, redirect refusal, size cap), the GUI in demo mode (including resize cost, theme repaint, hidden-tab behaviour and error handling), the hardening measures, and **real loopback captures on Linux with exact packet and byte counts and attribution to the test's own process**. A guard fails any test that reaches the real network.
 
-**Not verified yet:** capture on real Windows hardware (raw socket, Npcap), Windows process/service attribution against real tables, DPAPI key encryption, real requests to VirusTotal (the endpoints and fields follow its v3 API as checked from public documentation), the packaged `.exe` (built and smoke-tested only by the release workflow), Linux capture on a physical desktop session (tested in a headless container), and Python versions other than 3.12 until CI has run them.
+**Not verified yet:** capture on real Windows hardware (raw socket, Npcap), Windows process/service attribution against real tables, DPAPI key encryption, real requests to VirusTotal, AbuseIPDB or GreyNoise (endpoints and fields follow their public documentation as checked; answers are tested with canned samples in the documented shapes), the packaged `.exe` (built and smoke-tested only by the release workflow), Linux capture on a physical desktop session (tested in a headless container), and Python versions other than 3.12 until CI has run them.
 
 ## Licence
 
-GPL-3.0-or-later (see [LICENSE](LICENSE)); third-party notices in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). Binaries are built from the tagged source in this repository. VirusTotal and Npcap are separate third-party products with their own terms.
+GPL-3.0-or-later (see [LICENSE](LICENSE)); third-party notices in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). Binaries are built from the tagged source in this repository. Npcap and the threat-intel services are separate third-party products with their own terms.

@@ -5,7 +5,7 @@ Thanks for helping. This project aims to stay small, offline-by-default and hone
 ## Ground rules
 
 1. **Standard library only at runtime.** No new runtime dependencies.
-2. **No network traffic unless the user explicitly turns on the optional VirusTotal feature.** The only web address allowed in the source is VirusTotal's (a test enforces this).
+2. **No network traffic unless the user explicitly turns on the optional threat-intel lookups.** The only web addresses allowed in the source are the built-in providers' (a test enforces this). Support for a new vendor should be a provider definition, not vendor-specific code.
 3. **Never claim more than the code does**, in the UI or the docs. If a path is untested on a platform, say so.
 4. **Hostile input is the default**: decoders must not raise on any bytes; sanitise captured strings; bound every queue, table and cache.
 5. **No silent system changes**: no firewall, routing or process control, no hidden persistence.

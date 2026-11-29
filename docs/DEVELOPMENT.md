@@ -27,13 +27,13 @@ python3 -m unittest discover -s tests -v                       # logic tests; GU
 xvfb-run -a python3 -m unittest discover -s tests -v           # Linux: includes the GUI smoke tests
 sudo python3 -m unittest tests.test_inetgateway.LinuxCaptureIntegrationTests -v   # real loopback capture
 ```
-The suite never uses the real network: tests that involve lookups use fake responders and a guard that fails if the real fetch function is called.
+The suite never uses the real network (the fetch tests talk to a local HTTPS server created on the fly; they are skipped if the `openssl` command is missing): tests that involve lookups use fake responders and a guard that fails if the real fetch function is called.
 Tests that need privileges or a display are skipped (not failed) when those are missing, and say so.
 
 ## Rules the code follows (please keep them)
 
 - Standard library only at runtime. Build tools (PyInstaller) and dev tools are pinned in `requirements-*.txt`.
-- No network traffic unless the user turns on the optional lookups. The only web address allowed in the source is VirusTotal's (a test enforces it).
+- No network traffic unless the user turns on the optional lookups. The only web addresses allowed in the source are the built-in providers' (and the documentation template's); a test enforces it. Never hard-code a vendor into the logic: vendors are provider definitions.
 - Treat every captured string as untrusted (`safe_text`); decoders must never raise (add fuzz cases for new decoders); bound every queue, table and cache.
 - Never claim more than the backend can see. Wording in the UI and docs must match the code.
 - No silent system changes: no firewall, routing or process control.

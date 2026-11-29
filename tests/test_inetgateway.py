@@ -533,12 +533,6 @@ class DashboardStatsTests(unittest.TestCase):
         self.assertGreater(st.recv_pkts, 0)
 
 
-def vt_body(mal=0, sus=0, har=50, und=10, **extra):
-    attrs = {"last_analysis_stats": {"malicious": mal, "suspicious": sus, "harmless": har, "undetected": und}}
-    attrs.update(extra)
-    return json.dumps({"data": {"attributes": attrs}}).encode()
-
-
 class FakeClock:
     def __init__(self):
         self.t = 1_700_000_000.0
@@ -557,106 +551,432 @@ def forbid_real_network(*a, **k):
     raise AssertionError("the real network must not be used in tests")
 
 
-class IntelParsingTests(unittest.TestCase):
-    def test_classify_indicator(self):
-        self.assertEqual(lg.classify_indicator(" 8.8.8.8 "), ("ip", "8.8.8.8"))
-        self.assertEqual(lg.classify_indicator("2001:4860:4860::8888"), ("ip", "2001:4860:4860::8888"))
-        self.assertEqual(lg.classify_indicator("Example.COM."), ("domain", "example.com"))
-        self.assertEqual(lg.classify_indicator("44D88612FEA8A8F36DE82E1278ABB02F"), ("file", "44d88612fea8a8f36de82e1278abb02f"))
-        h = "a" * 64
-        self.assertEqual(lg.classify_indicator(h), ("file", h))
-        for bad in ("", "   ", "10.0.0.1", "192.168.1.5", "127.0.0.1", "::1", "printer.local", "nas.home.arpa",
-                    "not a domain", "http://example.com/x", "a" * 300, "evil.com/../../x", "x;rm -rf", "1.2.3", "ab12"):
-            with self.assertRaises(ValueError, msg=bad):
-                lg.classify_indicator(bad)
-        self.assertEqual(lg.classify_indicator("192.0.2.5", allow_private=True)[0], "ip")  # demo mode only
+def vt_doc(mal=0, sus=0, har=50, und=10, **attrs):
+    a = {"last_analysis_stats": {"malicious": mal, "suspicious": sus, "harmless": har, "undetected": und}}
+    a.update(attrs)
+    return json.dumps({"data": {"attributes": a}}).encode()
 
-    def test_only_truly_public_addresses_qualify(self):
-        for ip in ("8.8.8.8", "1.1.1.1", "2001:4860:4860::8888"):
-            self.assertTrue(lg.is_public_ip(ip), ip)
-        for ip in ("10.0.0.1", "172.16.5.5", "192.168.0.1", "127.0.0.1", "::1", "169.254.1.1", "fe80::1", "224.0.0.251",
-                   "ff02::fb", "239.255.255.250", "255.255.255.255", "0.0.0.0", "::", "100.64.0.1", "192.0.2.1",
-                   "198.51.100.9", "203.0.113.5", "240.0.0.1", "not an ip", ""):
-            self.assertFalse(lg.is_public_ip(ip), ip)
-            if ip and ip != "not an ip":
-                with self.assertRaises(ValueError, msg=ip):
-                    lg.classify_indicator(ip)
 
-    def test_urls_are_built_only_from_validated_values(self):
-        self.assertEqual(lg.vt_url("ip", "8.8.8.8"), "https://www.virustotal.com/api/v3/ip_addresses/8.8.8.8")
-        self.assertEqual(lg.vt_url("domain", "example.com"), "https://www.virustotal.com/api/v3/domains/example.com")
-        self.assertTrue(lg.vt_url("file", "a" * 64).endswith("/files/" + "a" * 64))
-        self.assertNotIn("/", lg.vt_url("domain", "a/b").split("/domains/")[1])  # path separators are percent-encoded
-        self.assertEqual(lg.gui_link("ip", "8.8.8.8"), "https://www.virustotal.com/gui/ip-address/8.8.8.8")
+def abuse_doc(score, reports=3, **extra):
+    d = {"abuseConfidenceScore": score, "totalReports": reports, "countryCode": "US", "isp": "ACME ISP"}
+    d.update(extra)
+    return json.dumps({"data": d}).encode()
 
-    def test_parse_ok_and_fields(self):
-        r = lg.parse_vt_response("ip", "8.8.8.8", 200, vt_body(3, 1, 60, 20, reputation=-5, as_owner="ACME-AS", country="US"), 5.0)
-        self.assertEqual((r["status"], r["mal"], r["sus"], r["har"], r["und"], r["rep"], r["owner"], r["country"]),
-                         ("ok", 3, 1, 60, 20, -5, "ACME-AS", "US"))
-        self.assertEqual(lg.engines(r), 84)
-        self.assertEqual(lg.verdict_text(r), "3 malicious, 1 suspicious of 84 engines")
 
-    def test_parse_hostile_or_odd_responses(self):
-        for body in (b"not json", b"[]", b"{}", b'{"data":{}}', b'{"data":{"attributes":[]}}',
-                     b'{"data":{"attributes":{"last_analysis_stats":[1,2]}}}'):
-            r = lg.parse_vt_response("ip", "8.8.8.8", 200, body, 1.0)
-            self.assertEqual(r["status"], "error", body)
-        r = lg.parse_vt_response("ip", "8.8.8.8", 200, vt_body(10 ** 9, -4, True, "x"), 1.0)
-        self.assertEqual((r["mal"], r["sus"], r["har"], r["und"]), (0, 0, 0, 0))  # out-of-range values are ignored
-        r = lg.parse_vt_response("ip", "8.8.8.8", 200, vt_body(as_owner="\x1b[31mevil\nowner"), 1.0)
-        self.assertNotIn("\x1b", r["owner"])
-        self.assertNotIn("\n", r["owner"])
+BUILTINS = lg.builtin_providers()
+VT, ABUSE, GREY = BUILTINS["virustotal"], BUILTINS["abuseipdb"], BUILTINS["greynoise"]
 
-    def test_parse_status_codes(self):
-        for code, want in ((404, "notfound"), (401, "badkey"), (403, "badkey"), (429, "ratelimited"), (500, "error"), (0, "error")):
-            self.assertEqual(lg.parse_vt_response("file", "a" * 64, code, b"boom", 1.0)["status"], want)
 
-    def test_severity_levels_and_wording(self):
-        def sev(m, s):
-            return lg.severity(lg.parse_vt_response("ip", "1.1.1.1", 200, vt_body(m, s), 1.0))
+def custom_spec(**over):
+    spec = {"id": "my-tip", "name": "My TIP", "types": ["ip", "domain"], "url": "https://ti.example.org/api?x={value}",
+            "headers": {"Authorization": "Bearer {key}"}, "key_required": True,
+            "parse": {"mode": "score", "score": "risk.score", "high_min": 80, "low_min": 40, "review_min": 1}}
+    spec.update(over)
+    return spec
+
+
+class ProviderDefinitionTests(unittest.TestCase):
+    def test_builtins_are_valid_https_only_and_listed(self):
+        self.assertEqual(sorted(BUILTINS), ["abuseipdb", "greynoise", "virustotal"])
+        for p in BUILTINS.values():
+            self.assertTrue(p.builtin)
+            self.assertTrue(all(u.startswith("https://") for u in p.urls.values()), p.id)
+            self.assertTrue(p.hosts and p.types)
+        self.assertEqual(VT.types, ["ip", "domain", "file"])
+        self.assertEqual(ABUSE.types, ["ip"])
+        self.assertFalse(GREY.key_required)
+        self.assertEqual(VT.hosts, ["www.virustotal.com"])
+
+    def test_every_builtin_round_trips_through_its_own_definition(self):
+        for p in BUILTINS.values():
+            spec = p.to_spec()
+            spec["id"] = p.id + "-copy"          # a copy must be accepted as a custom provider
+            q = lg.validate_provider(json.loads(json.dumps(spec)))
+            self.assertEqual((q.types, q.hosts, q.parse, q.rpm, q.daily), (p.types, p.hosts, p.parse, p.rpm, p.daily))
+
+    def test_template_and_valid_examples_are_accepted(self):
+        self.assertEqual(lg.validate_provider(json.loads(lg.PROVIDER_TEMPLATE)).id, "my-tip")
+        otx = {"id": "otx", "name": "AlienVault OTX (IPv4)", "types": ["ip"],
+               "url": "https://otx.alienvault.com/api/v1/indicators/IPv4/{value}/general",
+               "headers": {"X-OTX-API-KEY": "{key}"}, "parse": {"mode": "score", "score": "pulse_info.count", "high_min": 10, "low_min": 3, "review_min": 1}}
+        self.assertEqual(lg.validate_provider(otx).hosts, ["otx.alienvault.com"])
+        misp = {"id": "misp", "name": "My MISP", "types": ["ip", "domain"], "method": "POST",
+                "url": "https://misp.internal.example:8443/attributes/restSearch",
+                "body": '{"returnFormat": "json", "value": "{value}"}', "ca_file": "/etc/ssl/my-ca.pem",
+                "headers": {"Authorization": "{key}", "Accept": "application/json"},
+                "parse": {"mode": "score", "count_of": "response.Attribute", "high_min": 3, "low_min": 1}}
+        self.assertEqual(lg.validate_provider(misp).method, "POST")       # the value goes in the body, not the URL
+        qkey = custom_spec(url="https://api.example.org/check?ip={value}&apikey={key}", headers={})
+        self.assertEqual(lg.validate_provider(qkey).id, "my-tip")
+
+    def test_rejections(self):
+        bad = [
+            ("not a dict", [1, 2]),
+            ("bad id", custom_spec(id="Bad Id!")),
+            ("short id", custom_spec(id="a")),
+            ("reserved id", custom_spec(id="virustotal")),
+            ("plain http", custom_spec(url="http://ti.example.org/x?v={value}")),
+            ("ftp", custom_spec(url="ftp://ti.example.org/{value}")),
+            ("no scheme", custom_spec(url="ti.example.org/{value}")),
+            ("host placeholder", custom_spec(url="https://{value}.example.org/x")),
+            ("userinfo", custom_spec(url="https://user:pw@ti.example.org/{value}")),
+            ("no value placeholder", custom_spec(url="https://ti.example.org/static")),
+            ("unknown placeholder", custom_spec(url="https://ti.example.org/{value}/{secret}")),
+            ("key in path", custom_spec(url="https://ti.example.org/{key}/{value}", headers={})),
+            ("space in url", custom_spec(url="https://ti.example.org/a b/{value}")),
+            ("bad port", custom_spec(url="https://ti.example.org:99999/{value}")),
+            ("newline in url", custom_spec(url="https://ti.example.org/{value}\nHost: evil")),
+            ("header injection value", custom_spec(headers={"X-A": "ok\r\nX-Evil: 1"})),
+            ("header injection name", custom_spec(headers={"X-A\r\nEvil": "v"})),
+            ("forbidden header", custom_spec(headers={"Host": "evil.example", "A": "{key}"})),
+            ("header placeholder", custom_spec(headers={"A": "{value}"})),
+            ("key required but unused", custom_spec(headers={"Accept": "x"})),
+            ("bad method", custom_spec(method="DELETE")),
+            ("post without body", custom_spec(method="POST")),
+            ("get with body", custom_spec(body='{"v": "{value}"}')),
+            ("body not json", custom_spec(method="POST", body="not json {value}")),
+            ("key in body", custom_spec(method="POST", body='{"k": "{key}", "v": "{value}"}')),
+            ("rpm too high", custom_spec(rate={"rpm": 1000})),
+            ("daily zero", custom_spec(rate={"daily": 0})),
+            ("ttl too long", custom_spec(ttl_hours=99999)),
+            ("bad types", custom_spec(types=["ip", "mac"])),
+            ("empty types", custom_spec(types=[])),
+            ("no parse", custom_spec(parse=None)),
+            ("bad mode", custom_spec(parse={"mode": "eval", "score": "a"})),
+            ("code-like path", custom_spec(parse={"mode": "score", "score": "__import__('os').system('x')", "high_min": 1})),
+            ("both score and count", custom_spec(parse={"mode": "score", "score": "a", "count_of": "b", "high_min": 1})),
+            ("threshold order", custom_spec(parse={"mode": "score", "score": "a", "high_min": 10, "low_min": 50})),
+            ("class map bad severity", custom_spec(parse={"mode": "classification", "value": "v", "map": {"x": "Catastrophic"}})),
+            ("class map empty", custom_spec(parse={"mode": "classification", "value": "v", "map": {}})),
+            ("detail bad token", custom_spec(parse={"mode": "score", "score": "a", "high_min": 1, "detail": "${a b}"})),
+            ("too many extras", custom_spec(parse={"mode": "score", "score": "a", "high_min": 1, "extras": {str(i): "a" for i in range(9)}})),
+            ("name too long", custom_spec(name="x" * 80)),
+            ("huge", custom_spec(description="x" * 30000)),
+            ("not_found out of range", custom_spec(not_found=[200])),
+            ("ref with key", custom_spec(ref_url="https://ti.example.org/r?k={key}&v={value}")),
+        ]
+        for label, spec in bad:
+            with self.assertRaises(ValueError, msg=label):
+                lg.validate_provider(spec)
+
+    def test_every_error_message_is_user_readable(self):
+        with self.assertRaises(ValueError) as cm:
+            lg.validate_provider(custom_spec(url="http://ti.example.org/{value}"))
+        self.assertIn("https://", str(cm.exception))
+        with self.assertRaises(ValueError) as cm:
+            lg.validate_provider(custom_spec(headers={"Accept": "x"}))
+        self.assertIn("{key}", str(cm.exception))
+
+    def test_custom_provider_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            lg.save_custom_provider(custom_spec(), d)
+            lg.save_custom_provider(custom_spec(id="second", name="Second"), d)
+            _w(os.path.join(d, "broken.json"), b"{not json")
+            _w(os.path.join(d, "evil.json"), json.dumps(custom_spec(id="evil", url="http://x.example/{value}")).encode())
+            _w(os.path.join(d, "reserved.json"), json.dumps(custom_spec(id="virustotal")).encode())
+            _w(os.path.join(d, "readme.txt"), b"ignored")
+            found, problems = lg.load_custom_providers(d)
+            self.assertEqual(sorted(found), ["my-tip", "second"])
+            self.assertEqual(len(problems), 3)
+            self.assertTrue(all(":" in x for x in problems))
+            self.assertEqual([f for f in os.listdir(d) if f.endswith(".tmp")], [])
+            lg.delete_custom_provider("second", d)
+            lg.delete_custom_provider("second", d)                       # twice is fine
+            lg.delete_custom_provider("../../etc/passwd", d)             # ids are validated, never used as paths
+            self.assertEqual(sorted(lg.load_custom_providers(d)[0]), ["my-tip"])
+            self.assertEqual(lg.load_custom_providers(os.path.join(d, "missing"))[0], {})
+            with self.assertRaises(ValueError):
+                lg.save_custom_provider(custom_spec(id="../evil"), d)
+
+
+class ProviderRequestTests(unittest.TestCase):
+    def test_get_request_encodes_value_and_places_key(self):
+        r = lg.build_request(VT, "ip", "8.8.8.8", "K" * 64)
+        self.assertEqual(r["url"], "https://www.virustotal.com/api/v3/ip_addresses/8.8.8.8")
+        self.assertEqual(r["headers"]["x-apikey"], "K" * 64)
+        self.assertEqual((r["method"], r["body"], r["prefix"]), ("GET", None, "https://www.virustotal.com/"))
+        r = lg.build_request(ABUSE, "ip", "2001:db8::1", "K" * 20)
+        self.assertIn("ipAddress=2001%3Adb8%3A%3A1&", r["url"])
+        r = lg.build_request(VT, "domain", "a/b?c", "K" * 20)
+        self.assertNotIn("a/b", r["url"])                                    # separators are percent-encoded
+
+    def test_optional_key_header_is_omitted_when_no_key(self):
+        self.assertNotIn("key", lg.build_request(GREY, "ip", "8.8.8.8", None)["headers"])
+        self.assertEqual(lg.build_request(GREY, "ip", "8.8.8.8", "K" * 20)["headers"]["key"], "K" * 20)
+
+    def test_key_in_query_is_percent_encoded(self):
+        p = lg.validate_provider(custom_spec(url="https://api.example.org/c?ip={value}&apikey={key}", headers={}))
+        r = lg.build_request(p, "ip", "8.8.8.8", "a+b/c=")
+        self.assertIn("apikey=a%2Bb%2Fc%3D", r["url"])
+
+    def test_post_body_is_valid_json_even_for_awkward_values(self):
+        p = lg.validate_provider({"id": "post-tip", "name": "Post", "types": ["domain"], "method": "POST",
+                                  "url": "https://ti.example.org/search", "key_required": False,
+                                  "body": '{"q": "{value}", "n": 1}', "parse": {"mode": "score", "count_of": "hits", "high_min": 1}})
+        for v in ("example.com", 'we"ird.com', "back\\slash.com"):
+            r = lg.build_request(p, "domain", v, None)
+            self.assertEqual(json.loads(r["body"])["q"], v)
+            self.assertEqual(r["method"], "POST")
+
+    def test_reference_links(self):
+        self.assertEqual(lg.provider_ref(VT, "file", "a" * 64), "https://www.virustotal.com/gui/file/" + "a" * 64)
+        self.assertEqual(lg.provider_ref(ABUSE, "ip", "8.8.8.8"), "https://www.abuseipdb.com/check/8.8.8.8")
+        self.assertEqual(lg.provider_ref(lg.validate_provider(custom_spec()), "ip", "8.8.8.8"), "")
+
+
+class ProviderParsingTests(unittest.TestCase):
+    def parse(self, p, kind, status, body, value="8.8.8.8"):
+        return lg.parse_provider_response(p, kind, value, status, body, 100.0)
+
+    def test_json_get_and_templates(self):
+        doc = {"a": {"b": [{"c": 5}, {"c": "x"}]}, "t": True}
+        self.assertEqual(lg.json_get(doc, "a.b[0].c"), 5)
+        self.assertEqual(lg.json_get(doc, "a.b[1].c"), "x")
+        for miss in ("a.z", "a.b[9].c", "a.b.c", "q", "a.b[x]"):
+            self.assertIsNone(lg.json_get(doc, miss), miss)
+        self.assertEqual(lg.render_template("c=${a.b[0].c} t=${t} none=${nope} s=${a.b[1].c}", doc), "c=5 t=yes none= s=x")
+        self.assertEqual(lg.render_template("${a}", doc), "")                  # objects are never dumped into text
+
+    def test_virustotal_shape(self):
+        r = self.parse(VT, "ip", 200, vt_doc(3, 1, 60, 20, reputation=-5, as_owner="ACME-AS", country="US"))
+        self.assertEqual((r["status"], r["sev"], r["mal"], r["sus"], r["owner"], r["country"], r["provider"]),
+                         ("ok", "High", 3, 1, "ACME-AS", "US", "virustotal"))
+        self.assertEqual(r["extras"], {"reputation": "-5"})
+        self.assertEqual(r["detail"], "3 malicious, 1 suspicious of 84 engines")
+        self.assertEqual(r["ref"], "https://www.virustotal.com/gui/ip-address/8.8.8.8")
+        sev = lambda m, s: self.parse(VT, "ip", 200, vt_doc(m, s))["sev"]
         self.assertEqual([sev(0, 0), sev(0, 2), sev(1, 0), sev(2, 5), sev(3, 0), sev(40, 0)],
                          ["None", "Review", "Low", "Low", "High", "High"])
-        nf = lg.parse_vt_response("file", "a" * 64, 404, b"", 1.0)
-        self.assertEqual(lg.severity(nf), "Unknown")
-        self.assertIn("no verdict", lg.verdict_text(nf))
+        f = self.parse(VT, "file", 200, vt_doc(meaningful_name="tool.exe"), "a" * 64)
+        self.assertEqual(f["owner"], "tool.exe")                               # owner falls back through the path list
+
+    def test_abuseipdb_thresholds(self):
+        got = {s: self.parse(ABUSE, "ip", 200, abuse_doc(s))["sev"] for s in (0, 1, 24, 25, 74, 75, 100)}
+        self.assertEqual(got, {0: "None", 1: "Review", 24: "Review", 25: "Low", 74: "Low", 75: "High", 100: "High"})
+        r = self.parse(ABUSE, "ip", 200, abuse_doc(92, 41, usageType="Data Center"))
+        self.assertEqual((r["score"], r["owner"], r["country"], r["detail"]), (92.0, "ACME ISP", "US", "abuse confidence 92%, 41 reports in 90 days"))
+        self.assertEqual(r["extras"], {"usage type": "Data Center"})
+
+    def test_greynoise_classification_and_not_observed(self):
+        def doc(c):
+            return json.dumps({"ip": "1.2.3.4", "noise": True, "riot": False, "classification": c, "name": "scanner"}).encode()
+        got = {c: self.parse(GREY, "ip", 200, doc(c))["sev"] for c in ("malicious", "benign", "unknown", "MALICIOUS", "weird")}
+        self.assertEqual(got, {"malicious": "High", "benign": "None", "unknown": "Review", "MALICIOUS": "High", "weird": "Unknown"})
+        self.assertEqual(self.parse(GREY, "ip", 404, b"")["status"], "notfound")
+        self.assertEqual(self.parse(GREY, "ip", 200, doc("benign"))["detail"], "benign; noise yes; RIOT no")
+
+    def test_count_of_mode_for_list_results(self):
+        p = lg.validate_provider({"id": "lst", "name": "List", "types": ["ip"], "key_required": False, "url": "https://x.example.org/{value}",
+                                  "parse": {"mode": "score", "count_of": "response.Attribute", "high_min": 3, "low_min": 1}})
+        self.assertEqual(self.parse(p, "ip", 200, json.dumps({"response": {"Attribute": []}}).encode())["sev"], "None")
+        self.assertEqual(self.parse(p, "ip", 200, json.dumps({"response": {"Attribute": [1, 2]}}).encode())["sev"], "Low")
+        self.assertEqual(self.parse(p, "ip", 200, json.dumps({"response": {"Attribute": [1, 2, 3]}}).encode())["sev"], "High")
+        self.assertEqual(self.parse(p, "ip", 200, b'{"response": {}}')["status"], "error")
+
+    def test_error_statuses_and_custom_not_found(self):
+        p = lg.validate_provider(custom_spec(not_found=[404, 410]))
+        for code, want in ((404, "notfound"), (410, "notfound"), (401, "badkey"), (403, "badkey"), (429, "ratelimited"),
+                           (500, "error"), (0, "error"), (302, "error")):
+            self.assertEqual(self.parse(p, "ip", code, b"boom")["status"], want, code)
+        self.assertEqual(self.parse(VT, "ip", 410, b"")["status"], "error")     # only configured codes mean "no data"
+
+    def test_hostile_or_odd_answers_never_raise(self):
+        for body in (b"not json", b"[]", b"{}", b"null", b"123", b'"str"', b'{"data":{}}', b'{"data":{"attributes":[]}}',
+                     b'{"data":{"attributes":{"last_analysis_stats":[1,2]}}}', b"\xff\xfe\x00", b"{" * 50000):
+            for p, kind in ((VT, "ip"), (ABUSE, "ip"), (GREY, "ip")):
+                r = self.parse(p, kind, 200, body)
+                self.assertIn(r["status"], ("ok", "error"), body[:20])
+        r = self.parse(VT, "ip", 200, vt_doc(10 ** 9, -4, True, "x"))
+        self.assertEqual((r["mal"], r["sus"], r["har"], r["und"]), (0, 0, 0, 0))
+        r = self.parse(VT, "ip", 200, vt_doc(as_owner="\x1b[31mevil\nowner"))
+        self.assertNotIn("\x1b", r["owner"])
+        self.assertNotIn("\n", r["owner"])
+        r = self.parse(ABUSE, "ip", 200, json.dumps({"data": {"abuseConfidenceScore": "NaN-ish"}}).encode())
+        self.assertEqual(r["status"], "error")
+        r = self.parse(ABUSE, "ip", 200, json.dumps({"data": {"abuseConfidenceScore": True}}).encode())
+        self.assertEqual(r["status"], "error")                                  # booleans are not scores
+
+    def test_verdict_text(self):
+        self.assertIn("malicious", lg.verdict_text(self.parse(VT, "ip", 200, vt_doc(3))))
+        self.assertIn("No data", lg.verdict_text(self.parse(VT, "ip", 404, b"")))
+        self.assertIn("rejected", lg.verdict_text(self.parse(VT, "ip", 401, b"")))
         self.assertIn("not proof", lg.CAUTION)
         self.assertIn("does not mean safe", lg.CAUTION)
 
-    def test_demo_fetch_is_canned_and_parseable(self):
-        st, body = lg.demo_fetch(lg.vt_url("ip", "198.51.100.9"), "DEMO")
-        r = lg.parse_vt_response("ip", "198.51.100.9", st, body, 1.0)
-        self.assertEqual(lg.severity(r), "High")
+    def test_demo_fetch_answers_every_builtin_in_its_own_shape(self):
+        bad = "198.51.100.9"
+        for p in BUILTINS.values():
+            req = lg.build_request(p, "ip", bad, "DEMO-KEY-0000")
+            st, body = lg.demo_fetch(req)
+            r = self.parse(p, "ip", st, body, bad)
+            self.assertEqual(r["sev"], "High", p.id)
+        self.assertEqual(self.parse(GREY, "ip", *lg.demo_fetch(lg.build_request(GREY, "ip", "203.0.113.5", None)), "203.0.113.5")["status"], "notfound")
 
-    def test_redirects_are_never_followed_and_only_vt_urls_are_fetched(self):
-        self.assertIsNone(lg._NoRedirect().redirect_request(None, None, 302, "Found", {}, "https://evil.example/"))
-        st, body = lg.default_fetch("https://evil.example/api/v3/ip_addresses/1.1.1.1", "k" * 64)
+
+class FetchOverRealTlsTests(unittest.TestCase):
+    """default_fetch against a local HTTPS server with a self-signed certificate: no internet involved."""
+    @classmethod
+    def setUpClass(cls):
+        import shutil
+        import subprocess
+        import ssl
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        if not shutil.which("openssl"):
+            raise unittest.SkipTest("openssl command not available")
+        cls.tmp = tempfile.TemporaryDirectory()
+        cert, key = os.path.join(cls.tmp.name, "c.pem"), os.path.join(cls.tmp.name, "k.pem")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert, "-days", "2",
+                        "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"], check=True, capture_output=True)
+        cls.cert, cls.seen = cert, []
+        outer = cls
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _reply(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(n) if n else b""
+                outer.seen.append({"method": self.command, "path": self.path, "headers": dict(self.headers), "body": body})
+                if self.path.startswith("/redirect"):
+                    self.send_response(302)
+                    self.send_header("Location", "/lookup?indicator=elsewhere")
+                    self.end_headers()
+                elif self.path.startswith("/huge"):
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"x" * 2_500_000)
+                elif self.path.startswith("/notfound"):
+                    self.send_response(404)
+                    self.end_headers()
+                elif self.path.startswith("/limited"):
+                    self.send_response(429)
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"risk": {"score": 91, "reports": 12}, "asn": {"name": "TEST-AS"}}).encode())
+            do_GET = do_POST = _reply
+
+        cls.server = HTTPServer(("127.0.0.1", 0), H)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert, key)
+        cls.server.socket = ctx.wrap_socket(cls.server.socket, server_side=True)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(3)
+        cls.tmp.cleanup()
+
+    def setUp(self):
+        self.seen.clear()
+        base = "https://127.0.0.1:%d" % self.port
+        self.p = lg.validate_provider(custom_spec(url=base + "/lookup?indicator={value}", ca_file=self.cert,
+                                                  headers={"Authorization": "Bearer {key}"}, rate={"rpm": 60},
+                                                  parse={"mode": "score", "score": "risk.score", "high_min": 80, "low_min": 40,
+                                                         "owner": ["asn.name"], "detail": "risk ${risk.score}, ${risk.reports} reports"}))
+
+    def test_get_with_key_header_and_verified_tls(self):
+        req = lg.build_request(self.p, "ip", "8.8.8.8", "SECRETKEY123")
+        st, body = lg.default_fetch(req)
+        self.assertEqual(st, 200)
+        self.assertEqual(self.seen[0]["path"], "/lookup?indicator=8.8.8.8")
+        self.assertEqual(self.seen[0]["headers"]["Authorization"], "Bearer SECRETKEY123")
+        r = lg.parse_provider_response(self.p, "ip", "8.8.8.8", st, body, 1.0)
+        self.assertEqual((r["sev"], r["score"]), ("High", 91.0))
+
+    def test_certificate_is_verified_so_an_unknown_ca_fails(self):
+        req = lg.build_request(self.p, "ip", "8.8.8.8", "SECRETKEY123")
+        req["ca_file"] = None                                   # system trust store does not know the test certificate
+        st, body = lg.default_fetch(req)
         self.assertEqual(st, 0)
-        self.assertIn(b"refused", body)
+        self.assertIn(b"Network error", body)
+        self.assertEqual(self.seen, [])                         # nothing, including the key, was sent
+
+    def test_redirects_are_never_followed(self):
+        p = lg.validate_provider(custom_spec(url="https://127.0.0.1:%d/redirect?i={value}" % self.port, ca_file=self.cert))
+        st, _ = lg.default_fetch(lg.build_request(p, "ip", "8.8.8.8", "SECRETKEY123"))
+        self.assertEqual(st, 302)
+        self.assertEqual(len(self.seen), 1)                     # the Location target was not requested
+
+    def test_response_size_is_capped_and_statuses_pass_through(self):
+        for path, want in (("/huge", 200), ("/notfound", 404), ("/limited", 429)):
+            p = lg.validate_provider(custom_spec(url="https://127.0.0.1:%d%s?i={value}" % (self.port, path), ca_file=self.cert))
+            st, body = lg.default_fetch(lg.build_request(p, "ip", "8.8.8.8", "SECRETKEY123"))
+            self.assertEqual(st, want)
+            self.assertLessEqual(len(body), 1_000_000)
+
+    def test_post_sends_json_body(self):
+        p = lg.validate_provider({"id": "post-tip", "name": "Post", "types": ["domain"], "method": "POST", "key_required": False,
+                                  "url": "https://127.0.0.1:%d/lookup" % self.port, "ca_file": self.cert,
+                                  "body": '{"q": "{value}"}', "parse": {"mode": "score", "score": "risk.score", "high_min": 50}})
+        st, _ = lg.default_fetch(lg.build_request(p, "domain", "example.com", None))
+        self.assertEqual(st, 200)
+        self.assertEqual((self.seen[0]["method"], json.loads(self.seen[0]["body"])), ("POST", {"q": "example.com"}))
+        self.assertEqual(self.seen[0]["headers"]["Content-Type"], "application/json")
+
+    def test_urls_outside_the_providers_host_are_refused(self):
+        req = lg.build_request(self.p, "ip", "8.8.8.8", "SECRETKEY123")
+        for url in ("https://evil.example/lookup?indicator=1", "http://127.0.0.1:%d/lookup" % self.port, "file:///etc/passwd", ""):
+            st, body = lg.default_fetch(dict(req, url=url))
+            self.assertEqual(st, 0, url)
+            self.assertIn(b"refused", body)
+        self.assertEqual(self.seen, [])
+
+    def test_service_end_to_end_over_tls(self):
+        results = queue.Queue()
+        cache = lg.IntelCache(persist=False)
+        svc = lg.IntelService(cache, results)                   # real default_fetch, real TLS, local server
+        svc.interval_override = 0.0
+        svc.configure({"my-tip": self.p}, {"my-tip": {"enabled": True}}, {"my-tip": "SECRETKEY123"}, True)
+        self.assertEqual(svc.submit("ip", "8.8.8.8", "chrome.exe"), "queued")
+        svc.process("my-tip", svc.workers["my-tip"].jobs.get_nowait())
+        r = results.get_nowait()
+        self.assertEqual((r["status"], r["sev"], r["ctx"], r["owner"]), ("ok", "High", "chrome.exe", "TEST-AS"))
+        self.assertEqual(svc.submit("ip", "8.8.8.8", "again"), "cached")
+        self.assertEqual(len(self.seen), 1)
 
 
 class IntelStorageTests(unittest.TestCase):
-    def mkres(self, kind="ip", q="8.8.8.8", t=1000.0, mal=0):
-        return lg.parse_vt_response(kind, q, 200, vt_body(mal), t)
+    def mkres(self, p=VT, kind="ip", q="8.8.8.8", t=1000.0, mal=0):
+        return lg.parse_provider_response(p, kind, q, 200, vt_doc(mal), t)
 
-    def test_cache_ttl_and_peek(self):
+    def test_cache_ttl_per_provider_and_peek(self):
         clk = FakeClock()
         c = lg.IntelCache(persist=False, clock=clk)
         c.put(self.mkres(t=clk()))
-        self.assertIsNotNone(c.get("ip", "8.8.8.8"))
+        self.assertIsNotNone(c.get(VT, "ip", "8.8.8.8"))
         clk.t += 86400 + 1
-        self.assertIsNone(c.get("ip", "8.8.8.8"))          # expired for decisions
-        self.assertIsNotNone(c.peek("ip", "8.8.8.8"))      # still shown for display
-        f = self.mkres("file", "a" * 64, t=clk())
-        c.put(f)
+        self.assertIsNone(c.get(VT, "ip", "8.8.8.8"))            # expired for decisions
+        self.assertIsNotNone(c.peek("virustotal", "ip", "8.8.8.8"))   # still shown for display
+        c.put(self.mkres(kind="file", q="a" * 64, t=clk()))
         clk.t += 6 * 86400
-        self.assertIsNotNone(c.get("file", "a" * 64))      # files live 7 days
+        self.assertIsNotNone(c.get(VT, "file", "a" * 64))        # files live 7 days by default
+        short = lg.validate_provider(custom_spec(ttl_hours=1))
+        c.put(dict(self.mkres(t=clk()), provider="my-tip"))
+        clk.t += 3601
+        self.assertIsNone(c.get(short, "ip", "8.8.8.8"))
+
+    def test_providers_are_cached_independently(self):
+        c = lg.IntelCache(persist=False)
+        c.put(self.mkres(VT))
+        c.put(lg.parse_provider_response(ABUSE, "ip", "8.8.8.8", 200, abuse_doc(80), 1000.0))
+        self.assertEqual(sorted(r["provider"] for r in c.peek_all("ip", "8.8.8.8")), ["abuseipdb", "virustotal"])
+        self.assertEqual(c.peek_all("ip", "1.1.1.1"), [])
 
     def test_only_ok_and_notfound_are_cached(self):
         c = lg.IntelCache(persist=False)
         for code in (429, 500, 0, 401):
-            c.put(lg.parse_vt_response("ip", "8.8.8.8", code, b"", 1.0))
+            c.put(lg.parse_provider_response(VT, "ip", "8.8.8.8", code, b"", 1.0))
         self.assertEqual(len(c.entries), 0)
-        c.put(lg.parse_vt_response("ip", "8.8.8.8", 404, b"", 1.0))
+        c.put(lg.parse_provider_response(VT, "ip", "8.8.8.8", 404, b"", 1.0))
         self.assertEqual(len(c.entries), 1)
 
     def test_persistence_round_trip_and_atomic_file(self):
@@ -664,19 +984,25 @@ class IntelStorageTests(unittest.TestCase):
             path = os.path.join(d, "sub", "intel_cache.json")
             clk = FakeClock()
             c = lg.IntelCache(path=path, clock=clk)
-            c.put(self.mkres(t=clk(), mal=4))
-            c.bump()
-            c.bump()
+            r = self.mkres(t=clk(), mal=4)
+            r["ctx"] = "chrome.exe"
+            c.put(r)
+            c.bump("virustotal")
+            c.bump("virustotal")
+            c.bump("abuseipdb")
             self.assertTrue(c.save())
             self.assertEqual([f for f in os.listdir(os.path.dirname(path)) if f.endswith(".tmp")], [])
             c2 = lg.IntelCache(path=path, clock=clk)
             c2.load()
-            self.assertEqual(c2.get("ip", "8.8.8.8")["mal"], 4)
-            self.assertEqual(c2.used_today(), 2)
+            got = c2.get(VT, "ip", "8.8.8.8")
+            self.assertEqual((got["mal"], got["sev"], got["ctx"]), (4, "High", "chrome.exe"))
+            self.assertEqual((c2.used_today("virustotal"), c2.used_today("abuseipdb"), c2.total_used_today()), (2, 1, 3))
             with open(path) as fh:
-                self.assertNotIn("x-apikey", fh.read().lower())
+                raw = fh.read().lower()
+            self.assertNotIn("apikey", raw)
+            self.assertNotIn("x-apikey", raw)
 
-    def test_corrupt_and_hostile_cache_files(self):
+    def test_corrupt_old_and_hostile_cache_files(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "c.json")
             _w(path, b"{broken")
@@ -685,70 +1011,87 @@ class IntelStorageTests(unittest.TestCase):
             self.assertEqual(len(c.entries), 0)
             self.assertTrue(os.path.exists(path + ".bad"))
             self.assertIn("set aside", c.warning)
-            good = self.mkres(t=5.0)
-            bad_entries = {"ip:8.8.8.8": good,
-                           "ip:1.1.1.1": dict(good, mal="lots"),
-                           "ip:9.9.9.9": dict(good, kind="exe"),
-                           "mismatch:key": good,
-                           "ip:2.2.2.2": dict(good, q="2.2.2.2", status="ratelimited")}
-            _w(path, json.dumps({"version": 1, "usage": {"date": "x" * 99, "count": -5}, "entries": bad_entries}).encode())
+            _w(path, json.dumps({"version": 1, "entries": {"ip:8.8.8.8": {}}}).encode())     # an older layout is ignored
             c = lg.IntelCache(path=path)
             c.load()
-            self.assertEqual(list(c.entries), ["ip:8.8.8.8"])
+            self.assertEqual(len(c.entries), 0)
+            good = self.mkres(t=5.0)
+            ents = {"virustotal|ip|8.8.8.8": good,
+                    "virustotal|ip|1.1.1.1": dict(good, q="1.1.1.1", mal="lots"),
+                    "virustotal|ip|9.9.9.9": dict(good, q="9.9.9.9", kind="exe"),
+                    "mismatch|key": good,
+                    "virustotal|ip|2.2.2.2": dict(good, q="2.2.2.2", status="ratelimited"),
+                    "virustotal|ip|3.3.3.3": dict(good, q="3.3.3.3", sev="Catastrophic"),
+                    "../evil|ip|4.4.4.4": dict(good, provider="../evil", q="4.4.4.4"),
+                    "virustotal|ip|5.5.5.5": dict(good, q="5.5.5.5", extras={"a": 1})}
+            _w(path, json.dumps({"version": 2, "usage": {"date": "x" * 99, "counts": {"virustotal": -5, "../x": 3, "abuseipdb": "many"}},
+                                 "entries": ents}).encode())
+            c = lg.IntelCache(path=path)
+            c.load()
+            self.assertEqual(list(c.entries), ["virustotal|ip|8.8.8.8"])
+            self.assertEqual(c.usage["counts"], {})
 
-    def test_daily_counter_rolls_over_and_cache_is_bounded(self):
+    def test_daily_counters_roll_over_per_provider_and_cache_is_bounded(self):
         clk = FakeClock()
         c = lg.IntelCache(persist=False, clock=clk)
-        c.bump()
-        c.bump()
-        self.assertEqual(c.used_today(), 2)
+        c.bump("virustotal")
+        c.bump("virustotal")
+        c.bump("abuseipdb")
+        self.assertEqual((c.used_today("virustotal"), c.used_today("abuseipdb")), (2, 1))
         clk.t += 86400 * 2
-        self.assertEqual(c.used_today(), 0)
+        self.assertEqual((c.used_today("virustotal"), c.total_used_today()), (0, 0))
         for i in range(lg.IntelCache.MAX + 50):
             c.put(self.mkres(q="10.%d.%d.1" % (i // 250, i % 250), t=float(i)))
         self.assertLessEqual(len(c.entries), lg.IntelCache.MAX)
 
-    def test_key_store_round_trip_and_validation(self):
-        key = "a1B2" * 16
+    def test_key_store_per_provider(self):
+        k1, k2 = "a1B2" * 8, "z9.Y-8_" + "x" * 12
         with tempfile.TemporaryDirectory() as d:
-            ks = lg.KeyStore(os.path.join(d, "k", "vt_key.json"))
-            self.assertFalse(ks.exists())
-            self.assertIsNone(ks.load())
-            ks.save(key)
-            self.assertTrue(ks.exists())
+            ks = lg.KeyStore(os.path.join(d, "k", "keys.json"))
+            self.assertEqual((ks.exists("virustotal"), ks.load("virustotal"), ks.ids()), (False, None, []))
+            ks.save("virustotal", k1)
+            ks.save("my-tip", k2)
             if os.name != "nt":
                 self.assertEqual(ks.scheme, "plain")
-                self.assertEqual(os.stat(ks.path).st_mode & 0o077, 0)  # owner-only
-            self.assertEqual(ks.load(), key)
-            ks.clear()
-            self.assertFalse(ks.exists())
-            ks.clear()  # clearing twice is fine
-            for bad in ("", "short", "has space " + "a" * 40, "newline\n" + "a" * 40, "a" * 200, "key;" + "a" * 40, "\u00e9" * 40):
+                self.assertEqual(os.stat(ks.path).st_mode & 0o077, 0)         # owner-only
+            self.assertEqual((ks.load("virustotal"), ks.load("my-tip"), ks.ids()), (k1, k2, ["my-tip", "virustotal"]))
+            ks.clear("virustotal")
+            self.assertEqual((ks.load("virustotal"), ks.load("my-tip")), (None, k2))   # removing one keeps the other
+            ks.clear("virustotal")
+            ks.clear("my-tip")
+            self.assertFalse(os.path.exists(ks.path))
+            for bad in ("", "short", "has space " + "a" * 40, "newline\n" + "a" * 40, "a" * 300, "key;" + "a" * 40,
+                        "\u00e9" * 40, "{braces}" + "a" * 20, 'quo"te' + "a" * 20):
                 with self.assertRaises(ValueError, msg=repr(bad)):
-                    ks.save(bad)
+                    ks.save("virustotal", bad)
+            with self.assertRaises(ValueError):
+                ks.save("../evil", k1)
             _w(ks.path, b"garbage")
-            self.assertIsNone(ks.load())
-            _w(ks.path, json.dumps({"v": 1, "scheme": "plain", "data": "!!!notbase64"}).encode())
-            self.assertIsNone(ks.load())
+            self.assertEqual((ks.load("virustotal"), ks.ids()), (None, []))
+            _w(ks.path, json.dumps({"v": 2, "keys": {"virustotal": {"scheme": "plain", "data": "!!!notbase64"}}}).encode())
+            self.assertIsNone(ks.load("virustotal"))
 
-    def test_key_never_written_to_config(self):
-        key = "z9Y8" * 16
+    def test_keys_never_written_to_config(self):
+        key = "z9Y8" * 8
         with tempfile.TemporaryDirectory() as d:
             cfgp = os.path.join(d, "config.json")
-            lg.save_config(dict(lg.DEFAULT_CONFIG, vt_enabled=True), cfgp)
-            lg.KeyStore(os.path.join(d, "vt_key.json")).save(key)
+            lg.save_config(dict(lg.DEFAULT_CONFIG, ti_enabled=True, providers={"virustotal": {"enabled": True, "rpm": 3}}), cfgp)
+            lg.KeyStore(os.path.join(d, "keys.json")).save("virustotal", key)
             with open(cfgp) as fh:
                 raw = fh.read()
             self.assertNotIn(key, raw)
-            self.assertNotIn("key", " ".join(json.loads(raw).keys()))
+            self.assertEqual(json.loads(raw)["providers"], {"virustotal": {"enabled": True, "rpm": 3}})
 
-    def test_config_defaults_are_off_and_validated(self):
+    def test_config_defaults_validation_and_legacy_migration(self):
         d = lg.DEFAULT_CONFIG
-        self.assertEqual((d["vt_enabled"], d["vt_auto_ip"], d["vt_auto_domain"], d["vt_auto_hash"]), (False,) * 4)
-        cfg = lg.validate_config({"vt_enabled": "yes", "vt_rpm": 0, "vt_daily": 10 ** 9, "vt_auto_ip": 1})
-        self.assertEqual((cfg["vt_enabled"], cfg["vt_rpm"], cfg["vt_daily"], cfg["vt_auto_ip"]), (False, 4, 500, False))
-        cfg = lg.validate_config({"vt_enabled": True, "vt_rpm": 10, "vt_daily": 100})
-        self.assertEqual((cfg["vt_enabled"], cfg["vt_rpm"], cfg["vt_daily"]), (True, 10, 100))
+        self.assertEqual((d["ti_enabled"], d["ti_auto_ip"], d["ti_auto_domain"], d["ti_auto_hash"], d["providers"]), (False,) * 4 + ({},))
+        cfg = lg.validate_config({"ti_enabled": "yes", "ti_auto_ip": 1, "providers": {"Bad Id": {"enabled": True}, "ok-id": {"enabled": "yes", "rpm": 0, "daily": 10 ** 9, "x": 1}, "x": {}, "virustotal": [1]}})
+        self.assertEqual((cfg["ti_enabled"], cfg["ti_auto_ip"], cfg["providers"]), (False, False, {"ok-id": {}}))
+        cfg = lg.validate_config({"ti_enabled": True, "providers": {"abuseipdb": {"enabled": True, "rpm": 10, "daily": 100}}})
+        self.assertEqual((cfg["ti_enabled"], cfg["providers"]["abuseipdb"]), (True, {"enabled": True, "rpm": 10, "daily": 100}))
+        old = lg.validate_config({"vt_enabled": True, "vt_auto_ip": True, "vt_rpm": 4})   # settings from version 0.1.x
+        self.assertEqual((old["ti_enabled"], old["ti_auto_ip"], old["providers"]), (True, True, {"virustotal": {"enabled": True}}))
+        self.assertEqual(lg.validate_config({"providers": [1, 2]})["providers"], {})
 
 
 class IntelServiceTests(unittest.TestCase):
@@ -757,22 +1100,30 @@ class IntelServiceTests(unittest.TestCase):
         self.cache = lg.IntelCache(persist=False, clock=self.clk)
         self.results = queue.Queue()
         self.calls = []
-        self.responder = lambda url: (200, vt_body(0, 0))
+        self.answers = {"www.virustotal.com": lambda req: (200, vt_doc(0, 0)),
+                        "api.abuseipdb.com": lambda req: (200, abuse_doc(0)),
+                        "api.greynoise.io": lambda req: (404, b"")}
         self._orig = lg.default_fetch
         lg.default_fetch = forbid_real_network
 
-        def fetch(url, key):
-            self.calls.append((url, key))
-            return self.responder(url)
+        def fetch(req):
+            self.calls.append(req)
+            return self.answers[urllib_host(req["url"])](req)
         self.svc = lg.IntelService(self.cache, self.results, clock=self.clk, wait=self.clk.wait, fetch=fetch)
-        self.svc.configure("k" * 64, 4, 500)
+        self.settings = {"virustotal": {"enabled": True}, "abuseipdb": {"enabled": True}, "greynoise": {"enabled": False}}
+        self.keys = {"virustotal": "V" * 32, "abuseipdb": "A" * 32}
+        self.configure()
+
+    def configure(self, **over):
+        self.svc.configure(BUILTINS, over.get("settings", self.settings), over.get("keys", self.keys), over.get("master", True))
 
     def tearDown(self):
         lg.default_fetch = self._orig
 
     def run_all(self):
-        while not self.svc.jobs.empty():
-            self.svc.process(self.svc.jobs.get_nowait())
+        for pid, w in list(self.svc.workers.items()):
+            while not w.jobs.empty():
+                self.svc.process(pid, w.jobs.get_nowait())
 
     def drain(self):
         out = []
@@ -780,123 +1131,265 @@ class IntelServiceTests(unittest.TestCase):
             out.append(self.results.get_nowait())
         return out
 
-    def test_lookup_uses_vt_url_and_key_and_caches(self):
+    def test_fan_out_only_to_enabled_providers_that_handle_the_type(self):
         self.assertEqual(self.svc.submit("ip", "8.8.8.8", "chrome.exe"), "queued")
+        self.assertEqual(self.svc.submit("file", "a" * 64, "x.exe"), "queued")
+        self.assertEqual(self.svc.submit("domain", "example.com", "DNS answer"), "queued")
         self.run_all()
-        self.assertEqual(self.calls, [("https://www.virustotal.com/api/v3/ip_addresses/8.8.8.8", "k" * 64)])
-        res = self.drain()
-        self.assertEqual((res[0]["status"], res[0]["ctx"]), ("ok", "chrome.exe"))
-        self.assertEqual(self.svc.submit("ip", "8.8.8.8", "again"), "cached")   # no second request
-        self.run_all()
-        self.assertEqual(len(self.calls), 1)
-        self.assertEqual(self.cache.used_today(), 1)
+        hosts = sorted((urllib_host(c["url"]), c["url"].rsplit("/", 1)[-1]) for c in self.calls)
+        self.assertEqual(hosts, sorted([("www.virustotal.com", "8.8.8.8"), ("api.abuseipdb.com", "check?ipAddress=8.8.8.8&maxAgeInDays=90"),
+                                        ("www.virustotal.com", "a" * 64), ("www.virustotal.com", "example.com")]))
+        self.assertTrue(all(c["url"].startswith(c["prefix"]) and c["url"].startswith("https://") for c in self.calls))
+        self.assertEqual(sorted({r["provider"] for r in self.drain()}), ["abuseipdb", "virustotal"])
 
-    def test_rate_limit_spaces_requests(self):
-        for ip in ("8.8.8.8", "8.8.4.4", "1.1.1.1"):
-            self.svc.submit("ip", ip)
-        self.run_all()
-        self.assertEqual(len(self.calls), 3)
-        self.assertEqual(len(self.clk.waits), 2)
-        self.assertTrue(all(abs(w - 15.0) < 0.01 for w in self.clk.waits))   # 4 per minute -> one every 15 s
-
-    def test_daily_limit_blocks_requests(self):
-        self.svc.configure("k" * 64, 60, 2)
-        for ip in ("8.8.8.8", "8.8.4.4", "1.1.1.1"):
-            self.svc.submit("ip", ip)
-        self.run_all()
-        self.assertEqual(len(self.calls), 2)
-        self.assertEqual([r["status"] for r in self.drain()], ["ok", "ok", "dailylimit"])
-        self.assertIn("Daily limit", self.svc.status)
-
-    def test_rate_limited_response_backs_off_and_retries_then_gives_up(self):
-        self.responder = lambda url: (429, b"")
+    def test_keys_go_only_to_their_own_provider(self):
         self.svc.submit("ip", "8.8.8.8")
         self.run_all()
-        self.assertEqual(len(self.calls), 3)                      # first try plus two retries
-        self.assertGreaterEqual(sum(self.clk.waits), 120)         # at least 60 s back-off between tries
+        by_host = {urllib_host(c["url"]): c for c in self.calls}
+        self.assertEqual(by_host["www.virustotal.com"]["headers"]["x-apikey"], "V" * 32)
+        self.assertEqual(by_host["api.abuseipdb.com"]["headers"]["Key"], "A" * 32)
+        for c in self.calls:
+            self.assertNotIn(("A" * 32 if "virustotal" in c["url"] else "V" * 32), json.dumps(c["headers"]) + c["url"])
+
+    def test_master_switch_disabled_provider_and_missing_key(self):
+        self.configure(master=False)
+        self.assertEqual(self.svc.submit("ip", "8.8.8.8"), "none")
+        self.configure(settings={"virustotal": {"enabled": False}, "abuseipdb": {"enabled": False}})
+        self.assertEqual(self.svc.submit("ip", "8.8.8.8"), "none")
+        self.configure(keys={})
+        self.assertEqual(self.svc.submit("ip", "8.8.8.8"), "none")                  # required keys are missing
+        self.assertEqual(self.svc.status_of("virustotal"), "Needs an API key")
+        self.configure(settings={"greynoise": {"enabled": True}}, keys={})
+        self.assertEqual(self.svc.submit("ip", "8.8.8.8"), "queued")                # GreyNoise key is optional
+        self.run_all()
+        self.assertEqual(len(self.calls), 1)
+        self.assertNotIn("key", self.calls[0]["headers"])
+        self.assertEqual(self.calls, [c for c in self.calls if urllib_host(c["url"]) == "api.greynoise.io"])
+
+    def test_rate_limits_are_per_provider(self):
+        for ip in ("8.8.8.8", "8.8.4.4"):
+            self.svc.submit("ip", ip)
+        self.run_all()
+        self.assertEqual(len(self.calls), 4)
+        waits = [w for w in self.clk.waits if w > 0]
+        self.assertEqual(len(waits), 2)                                              # one wait per provider, not shared
+        self.assertTrue(any(abs(w - 15.0) < 0.5 for w in waits))                     # VirusTotal: 4/min
+        self.assertTrue(any(abs(w - 6.0) < 0.5 for w in waits))                      # AbuseIPDB: 10/min
+
+    def test_user_limits_override_provider_defaults(self):
+        self.configure(settings={"virustotal": {"enabled": True, "rpm": 60, "daily": 2}})
+        for ip in ("8.8.8.8", "8.8.4.4", "1.1.1.1"):
+            self.svc.submit("ip", ip)
+        self.run_all()
+        vt = [c for c in self.calls if "virustotal" in c["url"]]
+        self.assertEqual(len(vt), 2)                                                 # daily cap of 2
+        stubs = [r for r in self.drain() if r["status"] == "dailylimit"]
+        self.assertEqual(len(stubs), 1)
+        self.assertIn("Daily limit", self.svc.status_of("virustotal"))
+
+    def test_cache_hits_avoid_requests_and_manual_cached_results_are_emitted(self):
+        self.svc.submit("ip", "8.8.8.8", "chrome.exe")
+        self.run_all()
+        n = len(self.calls)
+        self.drain()
+        self.assertEqual(self.svc.submit("ip", "8.8.8.8", "again"), "cached")
+        self.assertEqual(self.drain(), [])                                           # automatic: nothing re-emitted
+        self.assertEqual(self.svc.submit("ip", "8.8.8.8", "manual check", manual=True), "cached")
+        self.assertEqual(len(self.drain()), 2)
+        self.run_all()
+        self.assertEqual(len(self.calls), n)
+
+    def test_rate_limited_answers_back_off_and_retry_then_give_up(self):
+        self.configure(settings={"virustotal": {"enabled": True}})
+        self.answers["www.virustotal.com"] = lambda req: (429, b"")
+        self.svc.submit("ip", "8.8.8.8")
+        self.run_all()
+        self.assertEqual(len(self.calls), 3)
+        self.assertGreaterEqual(sum(self.clk.waits), 120)
         self.assertEqual([r["status"] for r in self.drain()], ["ratelimited"])
         self.assertEqual(len(self.cache.entries), 0)
 
-    def test_bad_key_stops_further_requests_until_key_changes(self):
-        self.responder = lambda url: (401, b"")
+    def test_a_rejected_key_stops_only_that_provider(self):
+        self.answers["www.virustotal.com"] = lambda req: (401, b"")
         self.svc.submit("ip", "8.8.8.8")
         self.svc.submit("ip", "8.8.4.4")
         self.run_all()
-        self.assertEqual(len(self.calls), 1)
-        self.assertTrue(self.svc.key_rejected)
-        self.assertIn("rejected", self.svc.status)
-        self.svc.configure("n" * 64, 4, 500)
-        self.assertFalse(self.svc.key_rejected)
+        self.assertEqual(len([c for c in self.calls if "virustotal" in c["url"]]), 1)
+        self.assertEqual(len([c for c in self.calls if "abuseipdb" in c["url"]]), 2)  # the other provider carries on
+        self.assertTrue(self.svc.workers["virustotal"].key_rejected)
+        self.assertEqual(self.svc.status_of("virustotal"), "API key rejected")
+        self.assertEqual(self.svc.submit("ip", "1.1.1.1"), "queued")                  # only AbuseIPDB is still usable
+        self.configure(keys={"virustotal": "N" * 32, "abuseipdb": "A" * 32})
+        self.assertFalse(self.svc.workers["virustotal"].key_rejected)                 # a new key clears the rejection
 
     def test_not_found_is_cached_and_reported_without_verdict(self):
-        self.responder = lambda url: (404, b"")
-        self.svc.submit("file", "a" * 64, "tool.exe")
+        self.configure(settings={"greynoise": {"enabled": True}})
+        self.svc.submit("ip", "9.9.9.9", "svc")
         self.run_all()
         r = self.drain()[0]
-        self.assertEqual((r["status"], lg.severity(r)), ("notfound", "Unknown"))
-        self.assertEqual(self.svc.submit("file", "a" * 64), "cached")
+        self.assertEqual((r["provider"], r["status"], r["sev"]), ("greynoise", "notfound", "Unknown"))
+        self.assertEqual(self.svc.submit("ip", "9.9.9.9"), "cached")
 
-    def test_duplicates_and_queue_bound_and_manual_priority(self):
+    def test_duplicates_queue_bound_and_manual_priority(self):
         self.assertEqual(self.svc.submit("ip", "8.8.8.8"), "queued")
         self.assertEqual(self.svc.submit("ip", "8.8.8.8"), "duplicate")
         for i in range(lg.IntelService.MAX_QUEUE + 20):
             self.svc.submit("ip", "20.%d.%d.1" % (i // 250, i % 250))
         self.assertEqual(self.svc.submit("ip", "30.30.30.30"), "full")
-        self.assertEqual(self.svc.submit("ip", "9.9.9.9", manual=True), "queued")   # manual jobs bypass the bound
-        first = self.svc.jobs.get_nowait()
-        self.assertEqual(first[3], "9.9.9.9")                                          # and go first
+        self.assertEqual(self.svc.submit("ip", "9.9.9.9", manual=True), "queued")     # manual bypasses the bound
+        self.assertEqual(self.svc.workers["virustotal"].jobs.get_nowait()[3], "9.9.9.9")   # and goes first
 
-    def test_path_jobs_hash_files_and_send_only_the_hash(self):
+    def test_file_hashing_sends_only_the_hash(self):
+        import hashlib
         with tempfile.TemporaryDirectory() as d:
             exe = os.path.join(d, "tool.exe")
             _w(exe, b"MZ fake program bytes")
-            import hashlib
             want = hashlib.sha256(b"MZ fake program bytes").hexdigest()
-            self.svc.hash_fn = lg.sha256_file
-            self.svc.submit("path", exe, "tool.exe")
+            self.assertEqual(self.svc.process_path(exe, "tool.exe"), "queued")
             self.run_all()
-            self.assertEqual(self.calls[0][0], lg.VT_API + "files/" + want)
-            self.assertNotIn(d, self.calls[0][0])           # the path never leaves the machine
+            self.assertEqual(self.calls[0]["url"], "https://www.virustotal.com/api/v3/files/" + want)
+            self.assertNotIn(d, self.calls[0]["url"] + json.dumps(self.calls[0]["headers"]))   # the path never leaves the machine
             self.assertEqual(self.drain()[0]["ctx"], "tool.exe")
-            self.svc.submit("path", os.path.join(d, "missing.exe"))
-            self.run_all()
-            self.assertEqual(len(self.calls), 1)            # unreadable file: skipped, no request
-            self.assertIn("Skipped", self.svc.status)
+            self.assertEqual(self.svc.process_path(os.path.join(d, "missing.exe"), "x"), "skipped")
+        self.assertEqual(len(self.calls), 1)
 
-    def test_no_key_means_no_requests(self):
-        self.svc.configure(None, 4, 500)
-        self.svc.submit("ip", "8.8.8.8")
-        self.run_all()
-        self.assertEqual(self.calls, [])
-        self.assertIn("No valid API key", self.svc.status)
+    def test_submit_path_needs_a_provider_that_handles_files(self):
+        self.configure(settings={"abuseipdb": {"enabled": True}}, keys={"abuseipdb": "A" * 32})
+        self.assertEqual(self.svc.submit_path("/tmp/x"), "none")                      # AbuseIPDB handles IPs only
+        self.configure()
+        self.assertEqual(self.svc.submit_path("/tmp/x"), "queued")
 
-    def test_worker_thread_survives_a_failing_fetch(self):
-        def boom(url, key):
+    def test_worker_thread_survives_a_failing_provider_and_stops_cleanly(self):
+        def boom(req):
             raise RuntimeError("boom")
         svc = lg.IntelService(self.cache, self.results, fetch=boom)
-        svc.configure("k" * 64, 60, 500)
         svc.interval_override = 0.0
+        svc.configure(BUILTINS, {"virustotal": {"enabled": True}}, {"virustotal": "V" * 32}, True)
         svc.start()
         svc.submit("ip", "8.8.8.8")
         import time as _t
-        for _ in range(50):
-            if svc.status.startswith("Error"):
+        for _ in range(60):
+            if svc.workers["virustotal"].status.startswith("Error"):
                 break
             _t.sleep(0.05)
-        self.assertTrue(svc.status.startswith("Error"))
-        self.assertTrue(svc.thread.is_alive())
+        self.assertTrue(svc.workers["virustotal"].status.startswith("Error"))
+        self.assertTrue(svc.workers["virustotal"].thread.is_alive())
         svc.stop()
-        svc.thread.join(3)
+        for w in svc.workers.values():
+            w.thread.join(3)
+        svc.hash_thread.join(3)
+        self.assertFalse(any(w.thread.is_alive() for w in svc.workers.values()))
 
     def test_stop_during_wait_abandons_the_job(self):
         svc = lg.IntelService(self.cache, self.results, clock=self.clk, wait=lambda s: True,
-                              fetch=lambda u, k: self.calls.append(u) or (200, vt_body()))
-        svc.configure("k" * 64, 4, 500)
-        svc.last_call = self.clk()
+                              fetch=lambda req: self.calls.append(req) or (200, vt_doc()))
+        svc.configure(BUILTINS, {"virustotal": {"enabled": True}}, {"virustotal": "V" * 32}, True)
+        svc.workers["virustotal"].last_call = self.clk()
         svc.submit("ip", "8.8.8.8")
-        svc.process(svc.jobs.get_nowait())
+        svc.process("virustotal", svc.workers["virustotal"].jobs.get_nowait())
         self.assertEqual(self.calls, [])
 
+    def test_removed_providers_stop_receiving_work(self):
+        self.svc.configure({"virustotal": VT}, {"virustotal": {"enabled": True}}, {"virustotal": "V" * 32}, True)
+        self.assertNotIn("abuseipdb", self.svc.workers)
+        self.assertEqual(self.svc.submit("ip", "8.8.8.8"), "queued")
+        self.run_all()
+        self.assertEqual([urllib_host(c["url"]) for c in self.calls], ["www.virustotal.com"])
+
+
+def urllib_host(url):
+    import urllib.parse
+    return urllib.parse.urlsplit(url).hostname
+
+
+class FindingsAggregationTests(unittest.TestCase):
+    def res(self, p, q, sev, t, ctx="", kind="ip", status="ok"):
+        return {"provider": p, "kind": kind, "q": q, "t": t, "status": status, "sev": sev, "ctx": ctx}
+
+    def test_groups_worst_severity_and_flagged_by(self):
+        g = lg.aggregate_findings([
+            self.res("virustotal", "1.1.1.1", "High", 100, "chrome.exe"),
+            self.res("abuseipdb", "1.1.1.1", "None", 120, "chrome.exe"),
+            self.res("greynoise", "1.1.1.1", "Unknown", 110, status="notfound"),
+            self.res("virustotal", "2.2.2.2", "None", 90, "DNS answer"),
+            self.res("virustotal", "e.com", "Review", 80, "svc", kind="domain")])
+        by = {x["q"]: x for x in g}
+        self.assertEqual([x["q"] for x in g], ["1.1.1.1", "2.2.2.2", "e.com"])        # newest first
+        self.assertEqual((by["1.1.1.1"]["sev"], by["1.1.1.1"]["flagged_by"], by["1.1.1.1"]["ok_count"], by["1.1.1.1"]["t"]),
+                         ("High", ["virustotal"], 2, 120))
+        self.assertEqual(by["2.2.2.2"]["sev"], "None")
+        self.assertEqual(by["e.com"]["sev"], "Review")
+        only_nf = lg.aggregate_findings([self.res("greynoise", "3.3.3.3", "Unknown", 1, status="notfound")])
+        self.assertEqual(only_nf[0]["sev"], "Unknown")
+        self.assertEqual(lg.aggregate_findings([]), [])
+        self.assertEqual(lg.worst_severity(["None", "Low", "Unknown"]), "Low")
+        self.assertEqual(lg.worst_severity([]), "Unknown")
+
+    def test_summary_counts_hours_top_and_software(self):
+        now = 1_700_000_000.0
+        rs = [self.res("virustotal", "1.1.1.1", "High", now - 100, "chrome.exe"),
+              self.res("abuseipdb", "1.1.1.1", "High", now - 100, "chrome.exe"),
+              self.res("virustotal", "2.2.2.2", "None", now - 3700, "chrome.exe"),
+              self.res("virustotal", "3.3.3.3", "Low", now - 7300, "updater.exe"),
+              self.res("virustotal", "4.4.4.4", "Review", now - 99 * 3600, "manual check"),
+              self.res("virustotal", "e.com", "None", now - 50, "DNS answer", kind="domain")]
+        s = lg.intel_summary(lg.aggregate_findings(rs), now, hours=24)
+        self.assertEqual(s["counts"], {"High": 1, "Low": 1, "Review": 1, "None": 2, "Unknown": 0})
+        self.assertEqual((s["total"], s["flagged_total"]), (5, 3))
+        self.assertEqual(len(s["checked_hourly"]), 24)
+        self.assertEqual((s["checked_hourly"][-1], s["flagged_hourly"][-1]), (2, 1))   # 1.1.1.1 and e.com this hour
+        self.assertEqual((s["checked_hourly"][-2], s["flagged_hourly"][-2]), (1, 0))
+        self.assertEqual(sum(s["checked_hourly"]), 4)                                  # the 99-hour-old one is outside the window
+        self.assertEqual([g["q"] for g in s["top"]], ["1.1.1.1", "3.3.3.3", "4.4.4.4"])
+        self.assertEqual(s["software"], {
+            "chrome.exe": {"checked": 2, "flagged": 1, "worst": "High", "flagged_items": [("1.1.1.1", "High")]},
+            "updater.exe": {"checked": 1, "flagged": 1, "worst": "Low", "flagged_items": [("3.3.3.3", "Low")]}})   # pseudo contexts are not software
+
+
+def _lum(hex_):
+    def ch(v):
+        v /= 255.0
+        return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+    r, g, b = (int(hex_[i:i + 2], 16) for i in (1, 3, 5))
+    return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
+
+
+def contrast(a, b):
+    hi, lo = sorted((_lum(a), _lum(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+class ThemeAccessibilityTests(unittest.TestCase):
+    """The Frutiger Aero palettes must stay readable (WCAG AA, 4.5:1) in light and dark mode."""
+
+    def test_text_pairs_meet_aa(self):
+        for name, t in lg.THEMES.items():
+            for fg, bg in (("fg", "panel"), ("fg", "bg"), ("muted", "panel"), ("muted", "bg"), ("accent_fg", "accent"),
+                           ("accent_fg", "accent_hover"), ("selfg", "sel"), ("fg", "head"), ("fg", "btn"), ("fg", "btn_hover"),
+                           ("side_fg", "side"), ("side_fg", "side_hover"), ("nav_selfg", "nav_sel"), ("accent_hover", "bg"), ("accent", "panel"),
+                           ("fg", "sevhigh"), ("fg", "sevlow"), ("fg", "sevrev"), ("fg", "sevnone")):
+                self.assertGreaterEqual(contrast(t[fg], t[bg]), 4.5, "%s: %s on %s" % (name, fg, bg))
+            for tag, colour in t["tags"].items():
+                self.assertGreaterEqual(contrast(t["fg"], colour), 4.5, "%s: row tag %s" % (name, tag))
+
+    def test_severity_colours_are_distinct_and_readable(self):
+        for name, t in lg.THEMES.items():
+            self.assertEqual(sorted(t["sevcol"]), sorted(lg.SEVERITIES))
+            self.assertEqual(len(set(t["sevcol"].values())), len(lg.SEVERITIES))        # never rely on one colour for two verdicts
+            for sev, colour in t["sevcol"].items():
+                self.assertGreaterEqual(contrast(colour, t["panel"]), 3.0, "%s: %s on panel" % (name, sev))   # graphics need 3:1
+                self.assertGreaterEqual(contrast(lg.on_color(colour), colour), 4.5, "%s: badge %s" % (name, sev))
+
+    def test_both_themes_define_the_same_keys(self):
+        self.assertEqual(sorted(lg.THEMES["light"]), sorted(lg.THEMES["dark"]))
+        for name in lg.PALETTES:
+            self.assertEqual(len(lg.PALETTES[name]), 8)
+
+    def test_verdict_vocabulary_covers_every_severity(self):
+        for sev in lg.SEVERITIES:
+            self.assertIn(sev, lg.SEV_LABEL)
+            self.assertIn(sev, lg.SEV_MEANING)
+        self.assertEqual({lg.SEV_LABEL[s] for s in ("High", "None", "Unknown")}, {"Malicious", "Clean", "Unknown"})
 
 
 PROC_TCP = (
@@ -1075,6 +1568,190 @@ class LinuxCaptureIntegrationTests(unittest.TestCase):
 
 
 
+class DocumentationTests(unittest.TestCase):
+    """Examples in the docs must really work, or users copy broken definitions."""
+
+    def test_provider_examples_in_the_docs_validate(self):
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+        import re as _re
+        with open(os.path.join(root, "docs", "THREAT_INTEL_PROVIDERS.md"), encoding="utf-8") as fh:
+            doc = fh.read()
+        blocks = _re.findall(r"```json\n(.*?)```", doc, _re.S)
+        full = [b for b in blocks if _re.search(r'^\s*"id"\s*:', b, _re.M)]
+        self.assertGreaterEqual(len(full), 3)                         # generic, OTX and MISP examples
+        ids = []
+        for b in full:
+            p = lg.validate_provider(json.loads(b))
+            ids.append(p.id)
+        self.assertEqual(sorted(ids), ["acme-tip", "my-misp", "otx-ipv4"])
+        # the small parse fragments shown for each mode are valid when placed in a minimal definition
+        for b in blocks:
+            if '"parse"' in b and b not in full:
+                frag = json.loads("{" + b + "}")
+                spec = custom_spec(parse=frag["parse"])
+                lg.validate_provider(spec)
+
+    def test_every_doc_link_target_exists(self):
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+        import re as _re
+        for name in ("README.md", "docs/USER_GUIDE.md", "docs/THREAT_INTEL.md", "docs/THREAT_INTEL_PROVIDERS.md",
+                     "docs/PRIVACY.md", "docs/TROUBLESHOOTING.md", "docs/RELEASING.md", "CONTRIBUTING.md", "SECURITY.md"):
+            path = os.path.join(root, name)
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
+            for target in _re.findall(r"\]\(([^)#]+?)(?:#[^)]*)?\)", text):
+                if target.startswith(("http://", "https://", "mailto:", "../../")):
+                    continue
+                self.assertTrue(os.path.exists(os.path.normpath(os.path.join(os.path.dirname(path), target))),
+                                "%s links to missing %s" % (name, target))
+
+
+class RenderingTests(unittest.TestCase):
+    def test_corner_sprite_is_antialiased_and_correct(self):
+        fill, edge, bg = "#0c0c0d", "#2a2a2d", "#000000"
+        rows = lg.corner_rows(11, fill, edge, bg)
+        self.assertEqual((len(rows), {len(r) for r in rows}), (11, {11}))
+        close = lambda a, b: all(abs(int(a[i:i + 2], 16) - int(b[i:i + 2], 16)) <= 3 for i in (1, 3, 5))
+        self.assertEqual(rows[0][0], bg)                      # the very corner is outside the shape
+        self.assertEqual(rows[10][10], fill)                  # next to the card body: solid fill
+        self.assertTrue(close(rows[10][0], edge), rows[10][0])   # the arc meets the left border (a hair of blending)
+        self.assertTrue(close(rows[0][10], edge), rows[0][10])   # ... and the top border
+        shades = {px for r in rows for px in r}
+        self.assertGreater(len(shades), 8)                    # a hard-edged corner would have 3 colours
+        for px in shades:                                     # every shade lies between the three real colours
+            self.assertRegex(px, r"^#[0-9a-f]{6}$")
+        thick = lg.corner_rows(11, fill, "#ff0000", bg, bw=2)  # a 2-pixel focus ring
+        self.assertTrue(close(thick[10][0], "#ff0000"), thick[10][0])
+        self.assertEqual(thick[10][1], "#ff0000")
+        self.assertNotEqual(thick[10][2], "#ff0000")
+        for r in (2, 4, 8, 14):
+            self.assertEqual(len(lg.corner_rows(r, fill, edge, bg)), r)
+
+
+class HardeningTests(unittest.TestCase):
+    def deep(self, n=200000):
+        return ("[" * n + "]" * n).encode()
+
+    def test_oversized_and_absurdly_nested_files_are_set_aside_not_fatal(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = os.path.join(d, "config.json")
+            _w(cfg, b'{"theme": "dark", "pad": "' + b"x" * 1_100_000 + b'"}')           # over the 1 MB cap
+            c, warn = lg.load_config(cfg)
+            self.assertEqual(c, lg.DEFAULT_CONFIG)
+            self.assertIn("config.json.bad", warn)
+            _w(cfg, self.deep())                                                          # hostile nesting
+            c, warn = lg.load_config(cfg)
+            self.assertEqual(c, lg.DEFAULT_CONFIG)
+            self.assertIsNotNone(warn)
+            cache = lg.IntelCache(path=os.path.join(d, "cache.json"))
+            _w(cache.path, self.deep())
+            cache.load()
+            self.assertEqual((len(cache.entries), bool(cache.warning)), (0, True))
+            ks = lg.KeyStore(os.path.join(d, "keys.json"))
+            _w(ks.path, self.deep())
+            self.assertEqual((ks.load("virustotal"), ks.ids()), (None, []))
+            pd = os.path.join(d, "providers")
+            os.makedirs(pd)
+            _w(os.path.join(pd, "bomb.json"), self.deep(5000))
+            found, problems = lg.load_custom_providers(pd)
+            self.assertEqual((found, len(problems)), ({}, 1))
+            spec, msg = (lambda v: v._validate_text(self.deep().decode()))(type("V", (), {"_validate_text": lg.ThreatIntelView._validate_text})())
+            self.assertIsNone(spec)
+
+    def test_provider_answers_with_hostile_nesting_do_not_raise(self):
+        r = lg.parse_provider_response(VT, "ip", "8.8.8.8", 200, self.deep(), 1.0)
+        self.assertEqual(r["status"], "error")
+        r = lg.parse_provider_response(ABUSE, "ip", "8.8.8.8", 200, b'{"a":' * 100000, 1.0)
+        self.assertEqual(r["status"], "error")
+
+    def test_pcap_total_size_cap(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "big.pcap")
+            hdr = struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
+            rec = struct.pack("<IIII", 0, 0, 1000, 1000) + b"x" * 1000
+            _w(path, hdr + rec * 50)
+            self.assertEqual(len(lg.read_pcap(path, max_bytes=100_000)[2]), 50)
+            with self.assertRaises(ValueError) as cm:
+                lg.read_pcap(path, max_bytes=20_000)
+            self.assertIn("smaller capture", str(cm.exception))
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions")
+    def test_private_folders_and_files_and_unpredictable_temp_names(self):
+        with tempfile.TemporaryDirectory() as d:
+            newdir = os.path.join(d, "InetGateway")
+            lg.save_config(dict(lg.DEFAULT_CONFIG), os.path.join(newdir, "config.json"))
+            self.assertEqual(os.stat(newdir).st_mode & 0o777, 0o700)              # only this user can enter
+            self.assertEqual(os.stat(os.path.join(newdir, "config.json")).st_mode & 0o077, 0)
+            victim = os.path.join(d, "victim.txt")
+            _w(victim, b"precious")
+            out = os.path.join(d, "out.csv")
+            os.symlink(victim, out + ".tmp")                                         # the old, guessable temp name
+            lg.export_csv(out, [], 0.0)
+            lg.write_pcap(os.path.join(d, "o.pcap"), [], lg.LINK_RAW, 65535)
+            with open(victim, "rb") as fh:
+                self.assertEqual(fh.read(), b"precious")                              # the symlink was never followed
+            self.assertEqual(sorted(f for f in os.listdir(d) if f.startswith(".inetgateway-")), [])
+            self.assertEqual(os.stat(out).st_mode & 0o077, 0)                         # exports are private by default
+
+    def test_a_failed_write_leaves_no_temp_file_behind(self):
+        with tempfile.TemporaryDirectory() as d:
+            class Boom:
+                no, ts, wirelen = 1, 1.0, 1
+                src = dst = proto = proc = info = ""
+                @property
+                def raw(self):
+                    raise RuntimeError("boom")
+            with self.assertRaises(RuntimeError):
+                lg.write_pcap(os.path.join(d, "x.pcap"), [Boom()], lg.LINK_RAW, 65535)
+            self.assertEqual(os.listdir(d), [])
+
+    def test_tls_floor_and_secret_redaction_in_errors(self):
+        import ssl
+        import urllib.request
+        import urllib.error
+        seen = {}
+        orig_ctx, orig_open = ssl.create_default_context, urllib.request.build_opener
+
+        def spy_ctx(*a, **k):
+            ctx = orig_ctx(*a, **k)
+            seen["ctx"] = ctx
+            return ctx
+
+        class Opener:
+            def open(self, req, timeout=None):
+                raise urllib.error.URLError("a https://x/?k=SECRET%2BKEY%2F123 b https://x/?k=SECRET%2BKEY/123 c SECRET+KEY/123 d SECRET+KEY%2F123")
+        ssl.create_default_context = spy_ctx
+        urllib.request.build_opener = lambda *a, **k: Opener()
+        try:
+            p = lg.validate_provider(custom_spec(url="https://api.example.org/c?ip={value}&apikey={key}", headers={}))
+            req = lg.build_request(p, "ip", "8.8.8.8", "SECRET+KEY/123")
+            status, body = lg.default_fetch(req)
+        finally:
+            ssl.create_default_context, urllib.request.build_opener = orig_ctx, orig_open
+        self.assertEqual(seen["ctx"].minimum_version, ssl.TLSVersion.TLSv1_2)
+        self.assertEqual(status, 0)
+        self.assertNotIn(b"SECRET", body)                                             # the key in any common encoding
+        self.assertEqual(body.count(b"***"), 4)
+
+    def test_result_queue_is_bounded_and_workers_never_block(self):
+        results = queue.Queue(maxsize=2)
+        cache = lg.IntelCache(persist=False)
+        svc = lg.IntelService(cache, results, fetch=lambda req: (200, vt_doc(0)))
+        svc.interval_override = 0.0
+        svc.configure({"virustotal": VT}, {"virustotal": {"enabled": True}}, {"virustotal": "V" * 32}, True)
+        for i in range(6):
+            svc.submit("ip", "20.0.0.%d" % (i + 1))
+        for _ in range(6):
+            svc.process("virustotal", svc.workers["virustotal"].jobs.get_nowait())   # would hang if put() blocked
+        self.assertEqual(results.qsize(), 2)
+
+    def test_relative_paths_are_never_hashed(self):
+        svc = lg.IntelService(lg.IntelCache(persist=False), queue.Queue(), fetch=lambda r: (200, vt_doc()))
+        svc.configure({"virustotal": VT}, {"virustotal": {"enabled": True}}, {"virustotal": "V" * 32}, True)
+        self.assertEqual(svc.submit_path("relative/tool.exe"), "skipped")
+        self.assertEqual(svc.submit_path(os.path.abspath("tool.exe")), "queued")
+
+
 class OfflineTests(unittest.TestCase):
     def test_importing_and_decoding_makes_no_network_calls(self):
         calls = []
@@ -1090,12 +1767,12 @@ class OfflineTests(unittest.TestCase):
     def test_no_url_strings_in_source(self):
         with open(lg.__file__, encoding="utf-8") as fh:
             src = fh.read()
-        self.assertNotIn("http://", src)
-        # the only web address allowed in the program is the optional VirusTotal feature's
-        for line in src.splitlines():
-            if "https://" in line:
-                self.assertIn("virustotal.com", line)
-
+        import re as _re
+        self.assertIsNone(_re.search(r"http://[A-Za-z0-9]", src))      # no plain-http address anywhere
+        allowed = {"www.virustotal.com", "api.abuseipdb.com", "www.abuseipdb.com", "api.greynoise.io",
+                   "viz.greynoise.io", "ti.example.org"}               # built-in providers + the documentation template
+        hosts = set(_re.findall(r"https://([A-Za-z0-9][A-Za-z0-9.-]*)", src))
+        self.assertEqual(hosts - allowed, set())
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

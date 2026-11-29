@@ -10,8 +10,8 @@ before installing or using it). InetGateway only loads Npcap's wpcap.dll at runt
 
 Development-time only, not included: PyInstaller (GPL-2.0-or-later with a bootloader exception), used only by build_exe.bat.
 
-Optional online service, not included: **VirusTotal** (Threat Intel tab). It is a third-party service with its own terms of service and
-API usage limits, which apply to you when you use your own API key. InetGateway ships no VirusTotal code, data, or key.
+Optional online services, not included: **VirusTotal, AbuseIPDB, GreyNoise Community** (built-in provider definitions in the Threat Intel tab) and any provider you add yourself. Each is a third-party service with its own terms of service and
+API usage limits, which apply to you when you use your own API key. InetGateway ships no provider code, data or keys, only the addresses and field names needed to talk to them.
 
 ## What the packaged files contain
 

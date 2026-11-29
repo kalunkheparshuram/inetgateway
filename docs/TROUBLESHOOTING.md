@@ -30,6 +30,7 @@ Live capture uses an `AF_PACKET` socket and needs root or `CAP_NET_RAW`.
 - **Nothing happens on Start / "No capture interface found".** Check you picked an interface; on Windows without Npcap or admin rights the list can be short.
 - **High CPU or "Viewer drops" rising.** Sustained thousands of packets per second exceed what the Python viewer can keep up with. Use a capture filter at the network level, stop the capture, or use a pcap + Wireshark for heavy loads.
 - **No DNS names in the Dashboard.** Names are learned only from plain DNS answers seen on this PC. DNS over HTTPS, cached names and hard-coded IPs do not show names.
-- **VirusTotal: "API key rejected", "Rate limited", "Daily limit reached".** Check the key, wait (the app backs off by itself), or lower your request rate. *No valid API key* means the key was removed or never saved. Lookups never start unless you enabled them.
+- **Threat Intel: "API key rejected", "Rate limited", "Daily limit reached" (shown per provider on the Providers tab).** Check the key, wait (the app backs off by itself), or lower your request rate. *No valid API key* means the key was removed or never saved. Lookups never start unless you enabled them.
+- **A dialog says "An unexpected error occurred".** The program caught a bug, shows it at most once a minute per kind, and keeps running. Nothing is written or sent. If it repeats, please report it (without private data) with what you were doing.
 - **Settings file was unreadable.** It is renamed to `config.json.bad` and defaults are loaded; delete the `.bad` file when you are done with it.
 - **Reset everything.** Close the app and delete `%APPDATA%\InetGateway` (Windows) or `~/.config/InetGateway` (Linux).

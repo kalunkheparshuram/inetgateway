@@ -36,20 +36,20 @@ Starting a new capture clears the current packets after asking.
 
 Counts run from capture start and are not limited by the packet buffer. See [NETWORK_MONITORING.md](NETWORK_MONITORING.md) for what "Sent" and "Received" mean.
 
-- **Summary line:** sent and received totals, software seen, remote endpoints, DNS names learned.
+- **Statistic cards:** total packets, incoming and outgoing traffic, upload and download speed (trend arrow from the last 20 s of real data), active applications (seen in the last minute), unique remote IPs, threat-intel alerts. Below them a summary line: sent and received totals, software seen, remote endpoints, DNS names learned.
 - **Throughput graph:** the last 120 seconds, sent (solid) and received (dashed).
 - **Pie chart:** share of traffic by software, protocol, remote endpoint or direction (dropdown).
 - **Bar chart:** top remote endpoints by total bytes.
 - **Software and services table:** per program or service: packets and bytes each way, connections opened (outbound SYN), DNS queries, number of remotes, last seen (date and time). Click a row to filter the activity list.
 - **Activity table:** one row per software and remote endpoint: From and To (IP plus DNS name when learned), protocol and port, packets and bytes each direction, first and last seen, and the Threat intel result if you enabled lookups.
 
-## Threat Intel tab
+## Threat Intelligence screen
 
-System status, and the optional VirusTotal checks. Full details: [THREAT_INTEL.md](THREAT_INTEL.md).
+Optional, off by default. One scrolling dashboard: lookup controls and status, cards, severity pie, checks-per-hour graph, most serious indicators, every finding with a per-source breakdown and the software that contacted it, software and services involved, and the provider settings (VirusTotal, AbuseIPDB and GreyNoise are built in; *Add provider...* adds your own). Full details: [THREAT_INTEL.md](THREAT_INTEL.md) and [THREAT_INTEL_PROVIDERS.md](THREAT_INTEL_PROVIDERS.md).
 
 ## Themes and settings
 
-*View > Dark mode* switches between the light theme and the true-black theme; the choice is remembered. Settings are stored in
+The **Dark mode / Light mode** button in the top bar (or *View > Dark mode*) switches between the light "sky and aqua" theme and the dark "deep ocean" theme; the choice is remembered. Settings are stored in
 `%APPDATA%\InetGateway\config.json` (Windows) or `~/.config/InetGateway/config.json` (Linux). Deleting that folder resets everything.
 
 ## Keyboard

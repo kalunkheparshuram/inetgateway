@@ -37,7 +37,7 @@ install -m 0644 packaging/icons/inetgateway.svg "$STAGE/usr/share/icons/hicolor/
 gzip -9nc packaging/debian/inetgateway.1 > "$STAGE/usr/share/man/man1/inetgateway.1.gz"
 chmod 0644 "$STAGE/usr/share/man/man1/inetgateway.1.gz"
 install -m 0644 README.md "$STAGE/usr/share/doc/$PKG/README.md"
-for f in docs/USER_GUIDE.md docs/PRIVACY.md docs/THREAT_INTEL.md docs/NETWORK_MONITORING.md docs/TROUBLESHOOTING.md; do
+for f in docs/USER_GUIDE.md docs/PRIVACY.md docs/THREAT_INTEL.md docs/THREAT_INTEL_PROVIDERS.md docs/NETWORK_MONITORING.md docs/TROUBLESHOOTING.md; do
   [ -f "$f" ] && install -m 0644 "$f" "$STAGE/usr/share/doc/$PKG/$(basename "$f")"
 done
 sed "s/@VERSION@/${DEBVER}/g; s/@MAINTAINER@/$(printf '%s' "$MAINTAINER" | sed 's/[&/\]/\\&/g')/g" \
@@ -62,8 +62,9 @@ SIZE_KB="$(du -sk "$STAGE/usr" | cut -f1)"
 Description: offline packet viewer with a per-application dashboard
  InetGateway is a small Wireshark-style viewer: live capture on this machine,
  decoded packet details, a dashboard that groups traffic by program and
- service, DNS names learned from DNS answers, and optional VirusTotal
- lookups using your own API key (off by default).
+ service, DNS names learned from DNS answers, and optional threat-intelligence
+ lookups (VirusTotal, AbuseIPDB, GreyNoise or your own provider) using your
+ own API keys (off by default).
  .
  It only observes traffic that reaches this computer, never decrypts
  anything, makes no network connections unless you enable the optional
